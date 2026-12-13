@@ -211,14 +211,6 @@ fn fft_real_f32(input: &[f32], forward_fft: &dyn Fft<f32>) -> Vec<Complex32> {
     output
 }
 
-fn ifft_complex_owned_f32(
-    mut buffer: Vec<Complex32>,
-    inverse_fft: &dyn Fft<f32>,
-) -> Vec<Complex32> {
-    fft_in_place_f32(&mut buffer, inverse_fft, true);
-    buffer
-}
-
 /// Analytic-signal spectrum from the `n/2 + 1` unique bins: keep DC and
 /// Nyquist, double the interior bins, zero the negative frequencies.
 fn analytic_spectrum(half: &[Complex32], n: usize) -> Vec<Complex32> {
@@ -427,21 +419,6 @@ where
 
 fn mean(samples: &[f64]) -> f64 {
     samples.iter().sum::<f64>() / samples.len() as f64
-}
-
-fn shift_chroma_and_remove_dc(mut output: Vec<f32>, move_by: isize) -> Vec<f32> {
-    if output.is_empty() {
-        return output;
-    }
-
-    roll(&mut output, move_by);
-
-    let mean = sum_algebraic(&output) / output.len() as f32;
-    for sample in output.iter_mut() {
-        *sample -= mean;
-    }
-
-    output
 }
 
 /// Microseconds to input samples.
@@ -714,21 +691,21 @@ impl ConversionLoState {
     }
 }
 
-fn roll<T>(values: &mut [T], shift: isize) {
-    if values.is_empty() {
-        return;
-    }
-    let len = values.len() as isize;
-    let shift = shift.rem_euclid(len) as usize;
-    values.rotate_right(shift);
-}
-
 #[derive(Clone)]
 struct VideoChannels {
     demod: Vec<f32>,
     demod_05: Vec<f32>,
     demod_burst: Vec<f32>,
     envelope: Vec<f32>,
+}
+
+/// Where a block's demodulated channels go: `usable_blocksize` samples
+/// each, and the burst channel only with chroma processing.
+struct BlockOutput<'a> {
+    demod: &'a mut [f32],
+    demod_05: &'a mut [f32],
+    demod_burst: Option<&'a mut [f32]>,
+    envelope: &'a mut [f32],
 }
 
 #[derive(Clone)]
@@ -1314,13 +1291,18 @@ impl Decoder {
 
                 // Every block contributes exactly `usable_blocksize` samples per
                 // channel, so the field buffers are sized up front and each
-                // block appends straight into them.
-                let field_capacity = (requested_end - requested_begin) * usable_blocksize;
+                // block writes straight into its part of them.
+                let field_len = (requested_end - requested_begin) * usable_blocksize;
+                let burst_len = if self.spec.chroma_burst_block_fft_gain.is_some() {
+                    field_len
+                } else {
+                    0
+                };
                 let mut video = VideoChannels {
-                    demod: Vec::with_capacity(field_capacity),
-                    demod_05: Vec::with_capacity(field_capacity),
-                    demod_burst: Vec::with_capacity(field_capacity),
-                    envelope: Vec::with_capacity(field_capacity),
+                    demod: vec![0.0; field_len],
+                    demod_05: vec![0.0; field_len],
+                    demod_burst: vec![0.0; burst_len],
+                    envelope: vec![0.0; field_len],
                 };
                 let mut completed_blocks = true;
                 assert!(
@@ -1336,7 +1318,15 @@ impl Decoder {
                         completed_blocks = false;
                         break;
                     };
-                    decode_video_block(rawdata, &self.spec, &mut video);
+                    let at = (b - requested_begin) * usable_blocksize;
+                    let part = at..at + usable_blocksize;
+                    let out = BlockOutput {
+                        demod: &mut video.demod[part.clone()],
+                        demod_05: &mut video.demod_05[part.clone()],
+                        demod_burst: (burst_len != 0).then(|| &mut video.demod_burst[part.clone()]),
+                        envelope: &mut video.envelope[part],
+                    };
+                    decode_video_block(rawdata, &self.spec, out);
                 }
                 self.pending_result = if completed_blocks {
                     let rawdecode = FieldData {

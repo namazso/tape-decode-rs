@@ -1,19 +1,134 @@
+use std::cell::RefCell;
+
 use super::*;
 
-fn unwrap_hilbert(input: &[Complex32], freq: f64, offset: f32) -> Vec<f32> {
-    // `unwrap_angles` computes each phase derivative in f32, so the result is an
-    // f32-precision signal; store it as f32 instead of widening to f64. The
-    // downstream `rfft_f32` narrows to f32 regardless, so this is exact while
-    // halving the block-sized demod buffer's write and read traffic.
-    //
-    // `offset` recenters the demod (the 0-IRE carrier frequency `sys_ire0`) so
-    // the signal sits near zero rather than on a multi-MHz pedestal. The first
-    // sample is the only slot `unwrap_angles` leaves untouched, so seed it with
-    // the same `-offset` the rest receive (its baseline value was 0) to keep the
-    // whole buffer consistently centered.
-    let mut output = vec![-offset; input.len()];
-    unwrap_angles(input, &mut output, freq as f32, offset);
-    output
+/// Block-sized working memory of `decode_video_block`, kept per thread so the
+/// per-block chain neither allocates nor faults in fresh pages: the FFT
+/// scratch, the RF and work spectra (`n/2 + 1` bins), the analytic signal and
+/// the real-valued stage buffers.
+#[derive(Default)]
+struct BlockBuffers {
+    real_fft_scratch: Vec<Complex32>,
+    complex_fft_scratch: Vec<Complex32>,
+    rf_spectrum: Vec<Complex32>,
+    spectrum_a: Vec<Complex32>,
+    spectrum_b: Vec<Complex32>,
+    spectrum_c: Vec<Complex32>,
+    analytic: Vec<Complex32>,
+    raw_env: Vec<f32>,
+    demod: Vec<f32>,
+    real_a: Vec<f32>,
+    real_b: Vec<f32>,
+    real_c: Vec<f32>,
+}
+
+impl BlockBuffers {
+    /// Size every buffer for `spec`'s block transforms. The contents are
+    /// scratch: each stage writes a buffer whole before reading it.
+    fn fit(&mut self, spec: &DecoderSpec) -> &mut Self {
+        let n = BLOCKSIZE;
+        let half_bins = n / 2 + 1;
+        let real_scratch = spec
+            .fft_block_r2c_f32
+            .get_scratch_len()
+            .max(spec.fft_block_c2r_f32.get_scratch_len());
+        let complex_scratch = spec.fft_block_inverse_f32.get_inplace_scratch_len();
+        let zero = Complex32::new(0.0, 0.0);
+        self.real_fft_scratch.resize(real_scratch, zero);
+        self.complex_fft_scratch.resize(complex_scratch, zero);
+        for spectrum in [
+            &mut self.rf_spectrum,
+            &mut self.spectrum_a,
+            &mut self.spectrum_b,
+            &mut self.spectrum_c,
+        ] {
+            spectrum.resize(half_bins, zero);
+        }
+        self.analytic.resize(n, zero);
+        for real in [
+            &mut self.raw_env,
+            &mut self.demod,
+            &mut self.real_a,
+            &mut self.real_b,
+            &mut self.real_c,
+        ] {
+            real.resize(n, 0.0);
+        }
+        self
+    }
+}
+
+thread_local! {
+    static BLOCK_BUFFERS: RefCell<BlockBuffers> = RefCell::new(BlockBuffers::default());
+}
+
+/// Forward FFT of the real `input` to its `n/2 + 1` unique bins. The r2c
+/// transform uses `input` as scratch, so it is left undefined.
+fn rfft_into(
+    input: &mut [f32],
+    spectrum: &mut [Complex32],
+    r2c: &dyn RealToComplex<f32>,
+    scratch: &mut [Complex32],
+) {
+    r2c.process_with_scratch(input, spectrum, scratch)
+        .expect("r2c forward FFT failed");
+}
+
+/// Inverse FFT of the `n/2 + 1` unique bins to `n` real samples, without the
+/// `1/n` scale, which the caller applies as it consumes the output. The c2r
+/// transform uses `spectrum` as scratch, so it is left undefined.
+fn irfft_unscaled_into(
+    spectrum: &mut [Complex32],
+    output: &mut [f32],
+    c2r: &dyn ComplexToReal<f32>,
+    scratch: &mut [Complex32],
+) {
+    let n = output.len();
+    // The c2r transform rebuilds the signal from the unique bins directly
+    // (half-length inner FFT) instead of mirroring out the full Hermitian
+    // spectrum and running a full-length complex inverse. It rejects residual
+    // imaginary parts on the DC/Nyquist bins, which the filters can leave
+    // behind and which carry no signal.
+    spectrum[0].im = 0.0;
+    spectrum[n / 2].im = 0.0;
+    c2r.process_with_scratch(spectrum, output, scratch)
+        .expect("c2r inverse FFT failed");
+}
+
+/// `irfft_unscaled_into` with the `1/n` scale applied.
+fn irfft_into(
+    spectrum: &mut [Complex32],
+    output: &mut [f32],
+    c2r: &dyn ComplexToReal<f32>,
+    scratch: &mut [Complex32],
+) {
+    irfft_unscaled_into(spectrum, output, c2r, scratch);
+    let inv_scale = 1.0 / output.len() as f32;
+    for sample in output {
+        *sample *= inv_scale;
+    }
+}
+
+/// `values` rolled left by `shift`, read over `range`, as at most two slices.
+fn rolled_left_range(values: &[f32], shift: usize, range: Range<usize>) -> (&[f32], &[f32]) {
+    let len = values.len();
+    let start = (range.start + shift) % len;
+    let count = range.len();
+    if start + count <= len {
+        (&values[start..start + count], &[])
+    } else {
+        (&values[start..], &values[..start + count - len])
+    }
+}
+
+/// The instantaneous frequency of `input`, recentered by `offset` (the 0-IRE
+/// carrier frequency `sys_ire0`) so the signal sits near zero rather than on a
+/// multi-MHz pedestal. The first sample is the only slot `unwrap_angles` leaves
+/// untouched, so it is seeded with the same `-offset` the rest receive (its
+/// baseline value was 0) to keep the whole buffer consistently centered.
+fn unwrap_hilbert(input: &[Complex32], output: &mut [f32], freq: f64, offset: f32) {
+    output[0] = -offset;
+    unwrap_angles(input, output, freq as f32, offset);
 }
 
 fn slice_max(values: &[f32]) -> f32 {
@@ -48,62 +163,9 @@ fn replace_spikes(
     }
 }
 
-/// Forward FFT of a real signal to its `n/2 + 1` unique spectrum bins.
-/// The r2c transform consumes its input as scratch, so the buffer is taken by
-/// value; callers whose signal must survive pass a copy via `rfft_f32`.
-fn rfft_owned_f32(mut buffer: Vec<f32>, r2c: &dyn RealToComplex<f32>) -> Vec<Complex32> {
-    assert_eq!(buffer.len(), r2c.len());
-    let mut output = r2c.make_output_vec();
-    r2c.process(&mut buffer, &mut output)
-        .expect("r2c forward FFT failed");
-    output
-}
-
-fn rfft_f32(input: &[f32], r2c: &dyn RealToComplex<f32>) -> Vec<Complex32> {
-    rfft_owned_f32(input.to_vec(), r2c)
-}
-
-/// See `rfft_owned_f32` for the ownership contract.
-fn irfft_owned_f32(
-    mut spectrum: Vec<Complex32>,
-    n: Option<usize>,
-    c2r: &dyn ComplexToReal<f32>,
-) -> Vec<f32> {
-    if spectrum.is_empty() {
-        return Vec::new();
-    }
-
-    let n = n.unwrap_or_else(|| 2 * (spectrum.len() - 1));
-    assert_eq!(n, c2r.len());
-    assert_eq!(spectrum.len(), (n / 2) + 1);
-
-    // The c2r transform rebuilds the signal from the unique bins directly
-    // (half-length inner FFT) instead of mirroring out the full Hermitian
-    // spectrum and running a full-length complex inverse. It rejects residual
-    // imaginary parts on the DC/Nyquist bins, which the filters can leave
-    // behind and which carry no signal.
-    spectrum[0].im = 0.0;
-    spectrum[n / 2].im = 0.0;
-    let mut output = c2r.make_output_vec();
-    c2r.process(&mut spectrum, &mut output)
-        .expect("c2r inverse FFT failed");
-    let inv_scale = 1.0 / n as f32;
-    for sample in &mut output {
-        *sample *= inv_scale;
-    }
-    output
-}
-
-fn irfft_f32(input: &[Complex32], n: Option<usize>, c2r: &dyn ComplexToReal<f32>) -> Vec<f32> {
-    irfft_owned_f32(input.to_vec(), n, c2r)
-}
-
-fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Complex32]) -> Vec<f32> {
-    let nl_high_pass_f = spec
-        .video_nl_high_pass_f
-        .as_ref()
-        .expect("the nonlinear high-pass is built with the sub-deemphasis");
-    let high_pass_fft = spectrum_times_filter(out_video_fft, nl_high_pass_f);
+/// Subtract the amplitude-dependent share of the high-passed video `hf_part`
+/// from `out_video`. `hilbert` is the Hilbert transform of `hf_part`.
+fn sub_deemphasis(spec: &DecoderSpec, out_video: &mut [f32], hf_part: &[f32], hilbert: &[f32]) {
     let deviation = spec.video_sub_deemphasis_deviation / 2.0;
 
     let static_gain = spec
@@ -112,29 +174,15 @@ fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Comple
 
     // Get the instantaneous amplitude of the signal using the hilbert transform
     // and divide by the formats specified deviation so we get a amplitude compared to the specifications references.
-    // The analytic signal's real part is the high-passed signal itself and
-    // its imaginary part the Hilbert transform, the inverse of the spectrum
-    // rotated by -i on the interior bins (DC and Nyquist carry none), so both
-    // come out of the half-spectrum c2r transform instead of a full-length
-    // complex inverse of the one-sided spectrum.
-    let n = out_video.len();
-    let mut hilbert_fft: Vec<Complex32> = high_pass_fft
-        .iter()
-        .map(|bin| Complex32::new(bin.im, -bin.re))
-        .collect();
-    hilbert_fft[0] = Complex32::new(0.0, 0.0);
-    hilbert_fft[n / 2] = Complex32::new(0.0, 0.0);
-    let hilbert = irfft_owned_f32(hilbert_fft, Some(n), spec.fft_block_c2r_f32.as_ref());
-    let hf_part = irfft_owned_f32(high_pass_fft, Some(n), spec.fft_block_c2r_f32.as_ref());
     let inv_deviation = 1.0 / deviation;
-    let mut amplitude: Vec<f32> = hf_part
+    let amplitude: Vec<f32> = hf_part
         .iter()
-        .zip(&hilbert)
+        .zip(hilbert)
         .map(|(&hf, &hilbert)| hf.mul_add(hf, hilbert * hilbert).sqrt() * inv_deviation)
         .collect();
 
     // Clip the value after filtering to make sure we don't go negative.
-    amplitude = sosfiltfilt_f32(&spec.video_nl_amplitude_lpf, &amplitude);
+    let mut amplitude = sosfiltfilt_f32(&spec.video_nl_amplitude_lpf, &amplitude);
     // Hoist the per-spec tuning out of the loop so the body is loop-invariant
     // arithmetic the compiler can unswitch and vectorize; a multiply by 1.0 is
     // an exact identity, so the optional scales fold into unconditional muls.
@@ -164,21 +212,13 @@ fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Comple
     // Scale the band-pass filtered signal by one minus the resulting referenc
     // e.g this means it get scaled more at lower amplitudes.
     // Folding the optional static gain into an unconditional multiply (0.0 when
-    // absent) and collecting through the exact-size zip keeps the loop free of
-    // per-sample branches and capacity checks, so it vectorizes.
+    // absent) keeps the loop free of per-sample branches, so it vectorizes.
     let static_gain = static_gain.unwrap_or(0.0);
-    let output = out_video
-        .iter()
-        .zip(&hf_part)
-        .zip(&amplitude)
-        .map(|((&video, &hf), &amp)| {
-            let scaled_hf = hf * (1.0 - amp);
-            // And subtract it from the output signal.
-            video - scaled_hf - hf * static_gain
-        })
-        .collect();
-
-    output
+    for ((video, &hf), &amp) in out_video.iter_mut().zip(hf_part).zip(&amplitude) {
+        let scaled_hf = hf * (1.0 - amp);
+        // And subtract it from the output signal.
+        *video = *video - scaled_hf - hf * static_gain;
+    }
 }
 
 #[inline(always)]
@@ -193,34 +233,62 @@ fn multiply_spectrum_sample(sample: Complex32, filter: Complex32) -> Complex32 {
     )
 }
 
-fn multiply_spectrum_real(spectrum: &mut [Complex32], filter: &[f32]) {
-    assert_eq!(filter.len(), spectrum.len(), "length mismatch");
-    for (sample, &gain) in spectrum.iter_mut().zip(filter) {
-        *sample = Complex32::new(sample.re * gain, sample.im * gain);
+/// `output = spectrum * gain` for a real per-bin gain.
+fn spectrum_times_real(output: &mut [Complex32], spectrum: &[Complex32], gain: &[f32]) {
+    assert!(gain.len() >= spectrum.len(), "length mismatch");
+    for ((out, &sample), &gain) in output.iter_mut().zip(spectrum).zip(gain) {
+        *out = Complex32::new(sample.re * gain, sample.im * gain);
     }
 }
 
-fn spectrum_times_filter(spectrum: &[Complex32], filter: &[Complex32]) -> Vec<Complex32> {
+/// `output = spectrum * filter` for a complex per-bin filter.
+fn spectrum_times_filter(output: &mut [Complex32], spectrum: &[Complex32], filter: &[Complex32]) {
     assert_eq!(filter.len(), spectrum.len(), "length mismatch");
-    spectrum
-        .iter()
-        .zip(filter)
-        .map(|(&sample, &gain)| multiply_spectrum_sample(sample, gain))
-        .collect()
+    for ((out, &sample), &gain) in output.iter_mut().zip(spectrum).zip(filter) {
+        *out = multiply_spectrum_sample(sample, gain);
+    }
 }
 
-fn slice_vec<'a, T>(
-    values: &'a [T],
-    blockcut: usize,
-    blockcut_end: usize,
-    name: &'static str,
-) -> &'a [T] {
-    let len = values.len();
-    assert!(
-        blockcut + blockcut_end <= len,
-        "{name} length {len} is shorter than block cuts {blockcut}+{blockcut_end}"
-    );
-    &values[blockcut..len - blockcut_end]
+/// Analytic-signal spectrum from the `n/2 + 1` unique bins: keep DC and
+/// Nyquist, double the interior bins, zero the negative frequencies.
+fn analytic_spectrum_into(half: &[Complex32], spectrum: &mut [Complex32]) {
+    let half_bins = half.len();
+    let (positive, negative) = spectrum.split_at_mut(half_bins);
+    positive[0] = half[0];
+    for (out, &bin) in positive[1..half_bins - 1]
+        .iter_mut()
+        .zip(&half[1..half_bins - 1])
+    {
+        *out = bin * 2.0;
+    }
+    positive[half_bins - 1] = half[half_bins - 1];
+    negative.fill(Complex32::new(0.0, 0.0));
+}
+
+/// The analytic signal of the RF spectrum `rf_spectrum` into `analytic`, and
+/// its rectified real part `|Re|`, rolled by 4 samples, into `raw_env`.
+fn analytic_signal(
+    spec: &DecoderSpec,
+    rf_spectrum: &[Complex32],
+    analytic: &mut [Complex32],
+    raw_env: &mut [f32],
+    scratch: &mut [Complex32],
+) {
+    analytic_spectrum_into(rf_spectrum, analytic);
+    spec.fft_block_inverse_f32
+        .process_with_scratch(analytic, scratch);
+    let n = analytic.len();
+    let inv_scale = 1.0 / n as f32;
+    let (env_head, env_tail) = raw_env.split_at_mut(4);
+    let (analytic_head, analytic_tail) = analytic.split_at_mut(n - 4);
+    for (sample, env) in analytic_head.iter_mut().zip(env_tail) {
+        *sample *= inv_scale;
+        *env = sample.re.abs();
+    }
+    for (sample, env) in analytic_tail.iter_mut().zip(env_head) {
+        *sample *= inv_scale;
+        *env = sample.re.abs();
+    }
 }
 
 fn max_excluding_edges(values: &[f32], edge: usize) -> f32 {
@@ -241,48 +309,104 @@ fn ediff1d_complex_to_begin_zero(values: &[Complex32]) -> Vec<Complex32> {
     out
 }
 
-pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut VideoChannels) {
+pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: BlockOutput) {
+    BLOCK_BUFFERS
+        .with_borrow_mut(|buffers| decode_video_block_with(rawdata, spec, out, buffers.fit(spec)));
+}
+
+fn decode_video_block_with(
+    rawdata: &[f32],
+    spec: &DecoderSpec,
+    out: BlockOutput,
+    buffers: &mut BlockBuffers,
+) {
     assert_eq!(rawdata.len(), BLOCKSIZE, "a block is decoded whole");
+    let usable = spec.usable_blocksize();
+    assert!(
+        [&out.demod, &out.demod_05, &out.envelope]
+            .iter()
+            .all(|channel| channel.len() == usable)
+            && out
+                .demod_burst
+                .as_ref()
+                .is_none_or(|channel| channel.len() == usable),
+        "a block's output channels hold its usable samples"
+    );
+    let n = BLOCKSIZE;
+    let inv_scale = 1.0 / n as f32;
+    let kept = BLOCKCUT..n - BLOCKCUT_END;
+    let r2c = spec.fft_block_r2c_f32.as_ref();
+    let c2r = spec.fft_block_c2r_f32.as_ref();
+    let BlockBuffers {
+        real_fft_scratch: scratch,
+        complex_fft_scratch,
+        rf_spectrum,
+        spectrum_a,
+        spectrum_b,
+        spectrum_c,
+        analytic,
+        raw_env,
+        demod,
+        real_a,
+        real_b,
+        real_c,
+    } = buffers;
+
     // The whole RF conditioning chain works on the unique half spectrum; the
     // full (Hermitian) spectrum is only spelled out where the analytic signal
     // needs its one-sided complex inverse.
-    let mut indata_fft = rfft_f32(rawdata, spec.fft_block_r2c_f32.as_ref());
-    let half_bins = indata_fft.len();
+    real_a.copy_from_slice(rawdata);
+    rfft_into(real_a, rf_spectrum, r2c, scratch);
 
     // The color-under burst channel is the raw RF through the zero-phase
     // burst chain, a real gain on the spectrum just taken, applied before the
     // RF filters below rewrite that spectrum in place.
     if let Some(gain) = &spec.chroma_burst_block_fft_gain {
-        let spectrum = indata_fft
-            .iter()
-            .zip(gain)
-            .map(|(&bin, &gain)| bin * gain)
-            .collect();
-        let filtered = irfft_owned_f32(spectrum, None, spec.fft_block_c2r_f32.as_ref());
-        let burst = shift_chroma_and_remove_dc(filtered, spec.chroma_offset());
-        out.demod_burst
-            .extend_from_slice(slice_vec(&burst, BLOCKCUT, BLOCKCUT_END, "chroma"));
+        spectrum_times_real(spectrum_a, rf_spectrum, gain);
+        irfft_unscaled_into(spectrum_a, real_a, c2r, scratch);
+        // Scaled and rolled by the chroma offset in one copy.
+        let shift = spec.chroma_offset().rem_euclid(n as isize) as usize;
+        let (head, tail) = real_b.split_at_mut(shift);
+        let (from_tail, from_head) = real_a.split_at(n - shift);
+        for (dst, &src) in head.iter_mut().zip(from_head) {
+            *dst = src * inv_scale;
+        }
+        for (dst, &src) in tail.iter_mut().zip(from_tail) {
+            *dst = src * inv_scale;
+        }
+        let mean = sum_algebraic(real_b) / n as f32;
+        let demod_burst = out
+            .demod_burst
+            .expect("a block output for the burst channel with chroma processing");
+        for (dst, &sample) in demod_burst.iter_mut().zip(&real_b[kept.clone()]) {
+            *dst = sample - mean;
+        }
     }
 
-    if let Some(video_notch_f) = &spec.video_notch_filter {
-        multiply_spectrum_real(&mut indata_fft, &video_notch_f[..half_bins]);
+    match &spec.video_notch_filter {
+        Some(video_notch_f) => {
+            for ((sample, &notch), &rf) in rf_spectrum
+                .iter_mut()
+                .zip(video_notch_f)
+                .zip(&spec.video_rf_filter)
+            {
+                *sample = Complex32::new(sample.re * notch * rf, sample.im * notch * rf);
+            }
+        }
+        None => {
+            for (sample, &rf) in rf_spectrum.iter_mut().zip(&spec.video_rf_filter) {
+                *sample = Complex32::new(sample.re * rf, sample.im * rf);
+            }
+        }
     }
-    multiply_spectrum_real(&mut indata_fft, &spec.video_rf_filter[..half_bins]);
 
-    // Analytic signal (zeroed negative frequencies).
-    let hilbert_spectrum = analytic_spectrum(&indata_fft, BLOCKSIZE);
-    let mut hilbert = ifft_complex_owned_f32(hilbert_spectrum, spec.fft_block_inverse_f32.as_ref());
-
-    // The rectified envelope is |Re(analytic signal)|; derive it from `hilbert`
-    // rather than repeating the hilbert-filter multiply and inverse FFT. `c.re`
-    // is f32 and abs() only clears the sign bit, so keeping `raw_env` in f32 is
-    // exact and halves this block-sized buffer.
-    let mut raw_env: Vec<f32> = hilbert.iter().map(|c| c.re.abs()).collect();
-    roll(&mut raw_env, 4);
+    // Analytic signal (zeroed negative frequencies) and its rectified real
+    // part, the raw envelope.
+    analytic_signal(spec, rf_spectrum, analytic, raw_env, complex_fft_scratch);
 
     // `env` is a block-sized buffer that feeds the envelope output channel, the
     // mean below, and the high-boost gain.
-    let env = sosfiltfilt_f32(&spec.video_env_post_filter, &raw_env);
+    let env = sosfiltfilt_f32(&spec.video_env_post_filter, raw_env);
     let env_mean = sum_algebraic(&env) / env.len() as f32;
     let env_all_nonzero = env.iter().all(|&value| value != 0.0);
 
@@ -295,30 +419,22 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
             // The zero-phase band extraction is a real spectrum gain, applied
             // to the RF spectrum already in hand; only the per-sample envelope
             // gain below needs the time domain.
-            let mut high_spectrum = indata_fft.clone();
-            multiply_spectrum_real(&mut high_spectrum, rf_top);
-            let mut high_part =
-                irfft_owned_f32(high_spectrum, None, spec.fft_block_c2r_f32.as_ref());
-            assert_eq!(env.len(), high_part.len(), "env length mismatch");
+            spectrum_times_real(spectrum_a, rf_spectrum, rf_top);
+            irfft_into(spectrum_a, real_a, c2r, scratch);
             // The per-sample gain numerator is constant across the block, so
             // fold it into a single scale and only divide by the envelope level
             // per sample.
             let gain_numerator = env_mean * 0.9 * high_boost_value;
-            for (sample, &level) in high_part.iter_mut().zip(&env) {
+            for (sample, &level) in real_a.iter_mut().zip(&env) {
                 *sample *= gain_numerator / level;
             }
-            let high_part_fft = rfft_f32(&high_part, spec.fft_block_r2c_f32.as_ref());
-            assert_eq!(
-                high_part_fft.len(),
-                indata_fft.len(),
-                "high_part_fft length mismatch"
-            );
-            for (sample, boost) in indata_fft.iter_mut().zip(high_part_fft) {
+            rfft_into(real_a, spectrum_a, r2c, scratch);
+            for (sample, &boost) in rf_spectrum.iter_mut().zip(spectrum_a.iter()) {
                 *sample += boost;
             }
-            // The high boost rewrote indata_fft; recompute the analytic signal.
-            let hilbert_spectrum = analytic_spectrum(&indata_fft, BLOCKSIZE);
-            hilbert = ifft_complex_owned_f32(hilbert_spectrum, spec.fft_block_inverse_f32.as_ref());
+            // The high boost rewrote the RF spectrum; recompute the analytic
+            // signal.
+            analytic_signal(spec, rf_spectrum, analytic, raw_env, complex_fft_scratch);
         }
     } else {
         tracing::warn!("RF signal is weak. Is your deck tracking properly?");
@@ -330,15 +446,15 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     // This keeps the IIR/FFT filtering well-conditioned (the pedestal would
     // otherwise dominate the small high-frequency detail the filters extract).
     let ire0 = spec.sys_ire0;
-    let mut demod = unwrap_hilbert(&hilbert, spec.freq_hz(), spec.sys_ire0);
+    unwrap_hilbert(analytic, demod, spec.freq_hz(), ire0);
 
     // The diff-demod spike check compares against an absolute-Hz threshold;
     // shift it into the recentered domain by the same `ire0`.
     let diff_demod_check_value = iretohz(ire0, spec.sys_hz_ire, 100.0) * 2.0 - ire0;
-    if !spec.video_disable_diff_demod && max_excluding_edges(&demod, 20) > diff_demod_check_value {
-        let hilbert_diffed = ediff1d_complex_to_begin_zero(&hilbert);
-        let demod_b = unwrap_hilbert(&hilbert_diffed, spec.freq_hz(), spec.sys_ire0);
-        replace_spikes(&mut demod, &demod_b, diff_demod_check_value, 8, 30);
+    if !spec.video_disable_diff_demod && max_excluding_edges(demod, 20) > diff_demod_check_value {
+        let hilbert_diffed = ediff1d_complex_to_begin_zero(analytic);
+        unwrap_hilbert(&hilbert_diffed, real_a, spec.freq_hz(), ire0);
+        replace_spikes(demod, real_a, diff_demod_check_value, 8, 30);
     }
 
     // The video-EQ and chroma-trap stages are only active for a few formats.
@@ -347,36 +463,64 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     // ringing this trades against the time-domain cascade lands in the
     // BLOCKCUT margins, which are discarded.
     if let Some(fft_gain) = spec.video_eq_fft_gain.as_ref() {
-        let mut spectrum =
-            rfft_owned_f32(std::mem::take(&mut demod), spec.fft_block_r2c_f32.as_ref());
-        multiply_spectrum_real(&mut spectrum, fft_gain);
-        demod = irfft_owned_f32(spectrum, None, spec.fft_block_c2r_f32.as_ref());
+        rfft_into(demod, spectrum_a, r2c, scratch);
+        for (sample, &gain) in spectrum_a.iter_mut().zip(fft_gain) {
+            *sample = Complex32::new(sample.re * gain, sample.im * gain);
+        }
+        irfft_into(spectrum_a, demod, c2r, scratch);
     }
 
     if let Some(chroma_trap) = &spec.video_chroma_trap {
-        demod = chroma_trap.work(&demod);
+        *demod = chroma_trap.work(demod);
     }
 
-    // After this transform the demod buffer is only read again by the raw-tbc
-    // export path, so the common path moves it into the FFT scratch instead of
-    // copying a block-sized buffer.
-    let demod_fft = if spec.rf_export_raw_tbc {
-        rfft_f32(&demod, spec.fft_block_r2c_f32.as_ref())
+    // The raw-tbc export emits the demod itself, so it transforms a copy; the
+    // common path lets the transform consume the demod buffer.
+    let demod_fft = &mut *rf_spectrum;
+    if spec.rf_export_raw_tbc {
+        real_a.copy_from_slice(demod);
+        rfft_into(real_a, demod_fft, r2c, scratch);
     } else {
-        rfft_owned_f32(std::mem::take(&mut demod), spec.fft_block_r2c_f32.as_ref())
-    };
-    let out_video_fft = spectrum_times_filter(&demod_fft, &spec.video_filter);
-    let mut out_video = irfft_f32(&out_video_fft, None, spec.fft_block_c2r_f32.as_ref());
+        rfft_into(demod, demod_fft, r2c, scratch);
+    }
+    let out_video_fft = spectrum_a;
+    spectrum_times_filter(out_video_fft, demod_fft, &spec.video_filter);
 
-    if spec.video_nldeemp_enabled {
+    // The nonlinear and sub-deemphasis stages share the high-passed video: its
+    // spectrum is taken before the out_video inverse consumes out_video_fft.
+    let hf_part = real_b;
+    let need_hf = spec.video_nldeemp_enabled || spec.video_subdeemp_enabled;
+    if need_hf {
         let highpass = spec
             .video_nl_high_pass_f
             .as_ref()
             .expect("the nonlinear high-pass is built with the nonlinear deemphasis");
-        let hf_spectrum = spectrum_times_filter(&out_video_fft, highpass);
-        let hf_part = irfft_owned_f32(hf_spectrum, None, spec.fft_block_c2r_f32.as_ref());
+        let high_pass_fft = &mut *spectrum_b;
+        spectrum_times_filter(high_pass_fft, out_video_fft, highpass);
+        if spec.video_subdeemp_enabled {
+            // The analytic signal's real part is the high-passed signal itself
+            // and its imaginary part the Hilbert transform, the inverse of the
+            // spectrum rotated by -i on the interior bins (DC and Nyquist carry
+            // none), so both come out of the half-spectrum c2r transform
+            // instead of a full-length complex inverse of the one-sided
+            // spectrum.
+            let hilbert_fft = &mut *spectrum_c;
+            for (out, bin) in hilbert_fft.iter_mut().zip(high_pass_fft.iter()) {
+                *out = Complex32::new(bin.im, -bin.re);
+            }
+            hilbert_fft[0] = Complex32::new(0.0, 0.0);
+            hilbert_fft[n / 2] = Complex32::new(0.0, 0.0);
+            irfft_into(hilbert_fft, real_c, c2r, scratch);
+        }
+        irfft_into(high_pass_fft, hf_part, c2r, scratch);
+    }
+
+    let out_video = real_a;
+    irfft_into(out_video_fft, out_video, c2r, scratch);
+
+    if spec.video_nldeemp_enabled {
         // Clamped and subtracted in one pass, so `hf_part` is read once.
-        for (sample, hf) in out_video.iter_mut().zip(hf_part) {
+        for (sample, &hf) in out_video.iter_mut().zip(hf_part.iter()) {
             *sample -= hf.clamp(
                 spec.decoder_nonlinear_highpass_limit_l,
                 spec.decoder_nonlinear_highpass_limit_h,
@@ -385,43 +529,40 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     }
 
     if spec.video_subdeemp_enabled {
-        out_video = sub_deemphasis(spec, &out_video, &out_video_fft);
+        sub_deemphasis(spec, out_video, hf_part, real_c);
     }
 
     if let Some(sos) = spec.video_fsc_notch.as_ref() {
-        out_video = sosfiltfilt_f32(sos, &out_video);
+        *out_video = sosfiltfilt_f32(sos, out_video);
     }
 
-    let out_video05_fft = spectrum_times_filter(&demod_fft, &spec.video05_filter);
-    let mut out_video05 = irfft_owned_f32(out_video05_fft, None, spec.fft_block_c2r_f32.as_ref());
-    roll(
-        &mut out_video05,
-        -(DecoderSpec::VIDEO05_FILTER_OFFSET as isize),
-    );
+    let out_video05_fft = spectrum_b;
+    spectrum_times_filter(out_video05_fft, demod_fft, &spec.video05_filter);
+    let out_video05 = real_c;
+    irfft_unscaled_into(out_video05_fft, out_video05, c2r, scratch);
 
     // For the raw-tbc export path the demodulated signal is emitted directly;
-    // otherwise the filtered video is used. Both buffers are already f32, so the
-    // raw path moves `demod` straight into the shared output buffer instead of
-    // copying it element-by-element.
-    let output_video: Vec<f32> = if spec.rf_export_raw_tbc {
+    // otherwise the filtered video is used.
+    let output_video: &[f32] = if spec.rf_export_raw_tbc {
         demod
     } else {
         out_video
     };
-    // The three output channels share the identical `[BLOCKCUT .. len-BLOCKCUT_END]`
-    // index range. Append each channel with a single bulk extend: the
-    // exact-length iterators reserve once and the loops vectorize, unlike a
-    // fused loop of per-sample pushes with their capacity checks.
-    let demod_slice = slice_vec(&output_video, BLOCKCUT, BLOCKCUT_END, "demod");
-    let demod_05_slice = slice_vec(&out_video05, BLOCKCUT, BLOCKCUT_END, "demod_05");
-    let envelope_slice = slice_vec(&env, BLOCKCUT, BLOCKCUT_END, "envelope");
     // The luma channels carry the recentered demod; restore the absolute-Hz
     // pedestal here, as they leave the block, so the rest of the pipeline
     // (levels, scaling, output) is unchanged. The envelope is amplitude data and
-    // was never recentered.
-    let ire0_f32 = spec.sys_ire0;
-    out.demod.extend(demod_slice.iter().map(|&v| v + ire0_f32));
-    out.demod_05
-        .extend(demod_05_slice.iter().map(|&v| v + ire0_f32));
-    out.envelope.extend_from_slice(envelope_slice);
+    // was never recentered. The half-rate video is delayed by its filter, so
+    // it is read rolled back by that offset, and still needs its `1/n` scale.
+    for (dst, &v) in out.demod.iter_mut().zip(&output_video[kept.clone()]) {
+        *dst = v + ire0;
+    }
+    let (head, tail) = rolled_left_range(
+        out_video05,
+        DecoderSpec::VIDEO05_FILTER_OFFSET,
+        kept.clone(),
+    );
+    for (dst, &v) in out.demod_05.iter_mut().zip(head.iter().chain(tail)) {
+        *dst = v * inv_scale + ire0;
+    }
+    out.envelope.copy_from_slice(&env[kept]);
 }
