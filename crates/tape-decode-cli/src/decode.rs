@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use anyhow::{anyhow, bail, Result};
 use tape_decode::{Decoder, DecoderMetadata, DecoderSpec, LumaOutput, WriteableField, BLOCKSIZE};
 
-use crate::reader::DecodeReader;
+use crate::reader::{DecodeReader, SpareBuffers};
 use crate::writer::DecodeWriter;
 
 /// Stream `reader` from its current position (the stream start) through
@@ -20,21 +20,31 @@ fn decode_serial(
     spec: &DecoderSpec,
     mut sink: impl FnMut(&[WriteableField], Option<&DecoderMetadata>) -> Result<bool>,
 ) -> Result<()> {
-    // Feed the decoder one chunk at a time over a sliding window starting at
-    // absolute sample `base` (0, since reading begins at the stream start). A
-    // chunk exceeds one field's span, so each refill makes progress. `decode`
-    // reports the offset before which input is no longer needed; we drop that
-    // prefix, or seek forward past it when `start_offset` lands beyond the window.
+    // Feed the decoder at least a chunk at a time over a sliding window
+    // starting at absolute sample `base` (0, since reading begins at the
+    // stream start). A chunk exceeds one field's span, so each refill makes
+    // progress. `decode` reports the offset before which input is no longer
+    // needed; we drop that prefix, or seek forward past it when
+    // `start_offset` lands beyond the window.
     let chunk = spec.readlen() + 4 * BLOCKSIZE;
+    let spares = reader.spares();
     let mut window: Vec<f32> = Vec::new();
-    let mut read_buffer = vec![0.0f32; chunk];
     let mut base: u64 = 0;
     let mut read_pos: u64 = 0;
 
     loop {
-        let read = reader.read(&mut read_buffer)?;
-        window.extend_from_slice(&read_buffer[..read]);
-        let final_chunk = read < chunk;
+        let mut final_chunk = false;
+        let mut read = 0;
+        while read < chunk {
+            let samples = reader.read_chunk()?;
+            if samples.is_empty() {
+                final_chunk = true;
+                break;
+            }
+            window.extend_from_slice(&samples);
+            read += samples.len();
+            spares.give(samples);
+        }
         read_pos += read as u64;
 
         let (consumed, fields) = decoder.decode(&window, base, final_chunk);
@@ -192,55 +202,70 @@ fn fields_match(
 
 // --- Shared sequential input ------------------------------------------------
 //
-// Every worker shares one view of the input through `Tape`. A dedicated
+// Every reader shares one view of the input through `Tape`. A dedicated
 // forerunner thread owns the source and is the only thing that reads it: it
-// streams the input forward, once, into a shared buffer, staying ahead of the
-// furthest sample any decoder has asked for. Workers are pure consumers — they
-// take the buffer lock, copy out the samples they need, and, if those samples
-// are not buffered yet, park on a condvar until the forerunner delivers them.
-// The forerunner reads into a private scratch buffer with no lock held, so the
-// read syscall never blocks the decoders, and takes the lock only to append the
-// block it just read. Every reader publishes the first sample it still needs,
-// and the forerunner drops everything before the least of those (and before the
-// start of a segment still to be spawned) as it appends, so the buffered span
-// follows the slowest live decoder whatever the orchestrator is waiting on.
-// Because the source is only ever read forward, this works on non-seekable
-// inputs such as pipes.
-
-/// Largest block the forerunner reads from the source in one syscall.
-const TAPE_READ_BLOCK: usize = 1 << 20;
+// seeks to the first sample any reader needs, then streams the input
+// forward, once, as chunks of shared samples, staying ahead of the furthest
+// sample any reader has asked for. Readers are pure consumers: they take the
+// lock, copy out or share the samples they need, and, if those samples are
+// not buffered yet, park on a condvar until the forerunner delivers them.
+// The forerunner reads with no lock held, so the read never blocks the
+// readers, and takes the lock only to append the chunk it just read. Every
+// reader publishes the first sample it still needs, and the forerunner drops
+// the chunks before the least of those (and before the start of a segment
+// still to be spawned) as it appends, so the buffered span follows the
+// slowest live reader whatever the orchestrator is waiting on. Because the
+// source is only ever read forward, this works on non-seekable inputs such
+// as pipes.
 
 /// How far ahead of the furthest requested sample the forerunner keeps the
-/// buffer filled, so decoders find their input already buffered. The buffered
-/// span stays bounded because worker demand is bounded (see `refill`).
+/// buffer filled, so readers find their input already buffered. The buffered
+/// span stays bounded because reader demand is bounded (see `refill`).
 const TAPE_READ_AHEAD: u64 = 8 << 20;
 
-struct Tape {
+pub(crate) struct Tape {
     /// Buffered input and its bookkeeping. A plain mutex (rather than an
-    /// `RwLock`) suffices now that the read syscall happens off-lock in the
+    /// `RwLock`) suffices now that the read happens off-lock in the
     /// forerunner: every critical section here is a short copy or append.
     state: Mutex<BufState>,
     /// Signalled when the forerunner extends the frontier or reaches EOF; waited
-    /// on by workers blocked for samples not yet buffered.
+    /// on by readers blocked for samples not yet buffered.
     data_ready: Condvar,
-    /// Signalled when a worker raises `demand` (or on shutdown); waited on by the
+    /// Signalled when a reader raises `demand` (or on shutdown); waited on by the
     /// forerunner once it has read far enough ahead of demand.
     more_demand: Condvar,
     /// The forerunner's join handle, taken and joined by `shutdown`.
     forerunner: Mutex<Option<JoinHandle<()>>>,
+    /// Where the chunks no reader holds go back to the source once dropped.
+    spares: SpareBuffers,
+}
+
+/// Consecutive input samples from absolute sample `start`, as the source
+/// read them, shared by every reader that takes a block within them.
+struct Chunk {
+    start: u64,
+    samples: Arc<Vec<f32>>,
+}
+
+impl Chunk {
+    fn end(&self) -> u64 {
+        self.start + self.samples.len() as u64
+    }
 }
 
 struct BufState {
-    /// Buffered input samples (widened to `f32`) covering `[start, start + buf.len())`.
-    buf: Vec<f32>,
-    /// Absolute sample offset of `buf[0]`.
+    /// Buffered input samples covering `[start, end)`, in consecutive chunks.
+    chunks: VecDeque<Chunk>,
+    /// Absolute offset of the first buffered sample.
     start: u64,
+    /// Absolute offset past the last buffered sample: the frontier.
+    end: u64,
     /// Set once the source has reported end of input or failed.
     eof: bool,
     /// Total input length in samples, known once the source reported EOF.
     len: Option<u64>,
     /// The input error that ended the stream, rendered with its cause chain
-    /// so every worker whose read runs into it can report it.
+    /// so every reader whose read runs into it can report it.
     error: Option<String>,
     /// Tells the forerunner to stop reading and exit. Raised under the lock,
     /// like every stop flag a waiter on the tape's condvars checks: the waiter
@@ -256,23 +281,54 @@ struct BufState {
     /// The first sample a reader still to be started will need, while one is
     /// expected: the buffer is kept from there for it.
     reserve: Option<u64>,
-    /// Highest absolute offset any worker has requested. The forerunner reads up
+    /// Highest absolute offset any reader has requested. The forerunner reads up
     /// to `demand + TAPE_READ_AHEAD`. Reading ahead of actual demand (rather than
-    /// to a fixed cap) means it can never park while a worker still waits for
+    /// to a fixed cap) means it can never park while a reader still waits for
     /// input it chose not to read, so there is no risk of deadlock.
     demand: u64,
+}
+
+impl BufState {
+    /// The index of the chunk holding absolute sample `at`, which is buffered.
+    fn chunk_index(&self, at: u64) -> usize {
+        self.chunks.partition_point(|chunk| chunk.end() <= at)
+    }
+
+    /// Append the samples `[from, from + want)`, truncated at the frontier,
+    /// to `dst`. Returns the count appended.
+    fn append_to(&self, from: u64, want: usize, dst: &mut Vec<f32>) -> usize {
+        assert!(
+            from >= self.start,
+            "read at sample {from} behind the buffered start {}: the drop threshold passed a reader's input",
+            self.start
+        );
+        let to = from.saturating_add(want as u64).min(self.end);
+        let mut at = from;
+        for chunk in self.chunks.range(self.chunk_index(from)..) {
+            if at >= to {
+                break;
+            }
+            let lo = (at - chunk.start) as usize;
+            let hi = (to.min(chunk.end()) - chunk.start) as usize;
+            dst.extend_from_slice(&chunk.samples[lo..hi]);
+            at = chunk.start + hi as u64;
+        }
+        (to.max(from) - from) as usize
+    }
 }
 
 impl Tape {
     /// Build the tape and spawn its forerunner thread, which owns `source` for
     /// the rest of the decode. `reserve` is the first sample the first reader
-    /// will need. The returned handle must be passed to [`Tape::shutdown`]
-    /// once decoding finishes so the thread is joined.
-    fn new(source: DecodeReader, reserve: u64) -> Arc<Self> {
+    /// will need: the forerunner starts reading there. The returned handle
+    /// must be passed to [`Tape::shutdown`] once decoding finishes so the
+    /// thread is joined.
+    pub(crate) fn new(source: DecodeReader, reserve: u64) -> Arc<Self> {
         let tape = Arc::new(Self {
             state: Mutex::new(BufState {
-                buf: Vec::new(),
-                start: 0,
+                chunks: VecDeque::new(),
+                start: reserve,
+                end: reserve,
                 eof: false,
                 len: None,
                 error: None,
@@ -284,9 +340,10 @@ impl Tape {
             data_ready: Condvar::new(),
             more_demand: Condvar::new(),
             forerunner: Mutex::new(None),
+            spares: source.spares(),
         });
         let runner = Arc::clone(&tape);
-        let handle = thread::spawn(move || runner.forerun(source));
+        let handle = thread::spawn(move || runner.forerun(source, reserve));
         *tape.forerunner.lock().unwrap() = Some(handle);
         tape
     }
@@ -299,7 +356,7 @@ impl Tape {
     /// Register a reader by its progress counter, before it reads: the tape
     /// keeps every sample from the counter on for as long as a handle to it
     /// exists.
-    fn add_reader(&self, progress: &Arc<AtomicU64>) {
+    pub(crate) fn add_reader(&self, progress: &Arc<AtomicU64>) {
         self.state
             .lock()
             .unwrap()
@@ -309,16 +366,16 @@ impl Tape {
 
     /// Set the first sample a reader still to be started will need, or that
     /// none is expected, and drop what that releases.
-    fn set_reserve(&self, reserve: Option<u64>) {
+    pub(crate) fn set_reserve(&self, reserve: Option<u64>) {
         let mut state = self.state.lock().unwrap();
         state.reserve = reserve;
-        Self::drop_prefix(&mut state);
+        self.drop_prefix(&mut state);
     }
 
-    /// Drop the buffered samples no reader will ask for: those before the
-    /// least progress of the live readers and before the reserve. Readers
-    /// that have finished are forgotten here.
-    fn drop_prefix(state: &mut BufState) {
+    /// Drop the buffered chunks no reader will ask for: those ending before
+    /// the least progress of the live readers and before the reserve.
+    /// Readers that have finished are forgotten here.
+    fn drop_prefix(&self, state: &mut BufState) {
         state.readers.retain(|reader| reader.strong_count() != 0);
         let floor = state
             .readers
@@ -330,56 +387,43 @@ impl Tape {
         let Some(floor) = floor else {
             return;
         };
-        let drop_to = floor.min(state.start + state.buf.len() as u64);
-        if drop_to > state.start {
-            let n = (drop_to - state.start) as usize;
-            state.buf.drain(..n);
-            state.start = drop_to;
+        while state.chunks.front().is_some_and(|chunk| chunk.end() <= floor) {
+            let chunk = state.chunks.pop_front().expect("checked to exist");
+            // A chunk a block still holds is freed with the block.
+            if let Ok(samples) = Arc::try_unwrap(chunk.samples) {
+                self.spares.give(samples);
+            }
         }
+        state.start = state.chunks.front().map_or(state.end, |chunk| chunk.start);
     }
 
-    /// Copy the samples `[from, from + dst.len())` out of `state` into `dst`,
-    /// truncated at the buffered frontier. Returns the count written.
-    fn copy_out(state: &BufState, from: u64, dst: &mut [f32]) -> usize {
-        assert!(
-            from >= state.start,
-            "read at sample {from} behind the buffered start {}: the drop threshold passed a worker's input",
-            state.start
-        );
-        let lo = ((from - state.start) as usize).min(state.buf.len());
-        let hi = lo.saturating_add(dst.len()).min(state.buf.len());
-        let got = hi - lo;
-        dst[..got].copy_from_slice(&state.buf[lo..hi]);
-        got
-    }
-
-    /// Fill `dst` with samples starting at absolute offset `from`, blocking until
-    /// the forerunner has buffered them (or end of input is reached). Returns the
-    /// number of samples written and whether end of input was reached (fewer than
-    /// `dst.len()` were available), or `None` if `stop` was raised; a request
-    /// reaching past an input error fails with that error. `from` is at or
-    /// after the reader's registered progress, which the buffer is kept from.
-    fn read_into(
+    /// Wait until the samples `[from, from + want)` are buffered or the input
+    /// ends, then take them with `take`, which is given the lock and whether
+    /// the input ends before `from + want`. `None` if `stop` was raised, or
+    /// for a reader that is not registered, once the samples are dropped; a
+    /// request reaching past an input error fails with that error.
+    fn wait_for<T>(
         &self,
         from: u64,
-        dst: &mut [f32],
+        want: usize,
         stop: &AtomicBool,
-    ) -> Result<Option<(usize, bool)>> {
-        let want = dst.len() as u64;
-        let target = from + want;
+        unregistered: bool,
+        take: impl FnOnce(&BufState, bool) -> T,
+    ) -> Result<Option<T>> {
+        let target = from + want as u64;
         let mut state = self.state.lock().unwrap();
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || (unregistered && from < state.start) {
                 return Ok(None);
             }
-            if state.start + state.buf.len() as u64 >= target {
-                return Ok(Some((Self::copy_out(&state, from, dst), false)));
+            if state.end >= target {
+                return Ok(Some(take(&state, false)));
             }
             if state.eof {
                 if let Some(message) = &state.error {
                     bail!("{message}");
                 }
-                return Ok(Some((Self::copy_out(&state, from, dst), true)));
+                return Ok(Some(take(&state, true)));
             }
             // Not buffered yet: raise the forerunner's read target to cover us,
             // then wait for it to deliver. Because it always reads ahead of
@@ -392,39 +436,49 @@ impl Tape {
         }
     }
 
-    /// The forerunner thread body: own the source and stream it forward into the
-    /// shared buffer, keeping the frontier `TAPE_READ_AHEAD` ahead of the furthest
-    /// requested sample. The read syscall runs with no lock held; the lock is
-    /// taken only to append the block (or mark EOF) and wake waiting workers.
-    fn forerun(&self, mut source: DecodeReader) {
-        let mut scratch = vec![0.0f32; TAPE_READ_BLOCK];
+    /// Append the samples `[from, from + want)` to `dst`, blocking until the
+    /// forerunner has buffered them (or end of input is reached). Returns the
+    /// number of samples appended and whether end of input was reached (fewer
+    /// than `want` were available), or `None` if `stop` was raised; a request
+    /// reaching past an input error fails with that error. `from` is at or
+    /// after the reader's registered progress, which the buffer is kept from.
+    pub(crate) fn read_into(
+        &self,
+        from: u64,
+        want: usize,
+        dst: &mut Vec<f32>,
+        stop: &AtomicBool,
+    ) -> Result<Option<(usize, bool)>> {
+        self.wait_for(from, want, stop, false, |state, ended| {
+            (state.append_to(from, want, dst), ended)
+        })
+    }
+
+    /// The forerunner thread body: own the source, seek it to `first` (the
+    /// first sample any reader needs), and stream it forward into the shared
+    /// buffer, keeping the frontier `TAPE_READ_AHEAD` ahead of the furthest
+    /// requested sample. The reads run with no lock held; the lock is taken
+    /// only to append a chunk (or mark EOF) and wake waiting readers.
+    fn forerun(&self, mut source: DecodeReader, first: u64) {
+        let mut read = source.seek_samples(first).map(|()| None::<Vec<f32>>);
         loop {
-            // Decide how much to read, or park until demand grows (or we stop).
-            let to_read = {
-                let mut state = self.state.lock().unwrap();
-                loop {
-                    if state.stop || state.eof {
-                        return;
-                    }
-                    let frontier = state.start + state.buf.len() as u64;
-                    let target = state.demand.saturating_add(TAPE_READ_AHEAD);
-                    if frontier < target {
-                        break (target - frontier).min(TAPE_READ_BLOCK as u64) as usize;
-                    }
-                    state = self.more_demand.wait(state).unwrap();
-                }
-            };
-            // Read the next block with no lock held.
-            let read = source.read(&mut scratch[..to_read]);
             let mut state = self.state.lock().unwrap();
-            Self::drop_prefix(&mut state);
+            self.drop_prefix(&mut state);
             match read {
-                Ok(0) => {
+                Ok(None) => {}
+                Ok(Some(samples)) if samples.is_empty() => {
                     state.eof = true;
-                    state.len = Some(state.start + state.buf.len() as u64);
+                    state.len = Some(state.end);
                 }
-                Ok(n) => state.buf.extend_from_slice(&scratch[..n]),
-                // Ends the stream like EOF so waiters wake; `read_into` fails
+                Ok(Some(samples)) => {
+                    let start = state.end;
+                    state.end += samples.len() as u64;
+                    state.chunks.push_back(Chunk {
+                        start,
+                        samples: Arc::new(samples),
+                    });
+                }
+                // Ends the stream like EOF so waiters wake; `wait_for` fails
                 // the requests that reach past it.
                 Err(error) => {
                     state.error = Some(format!("{error:#}"));
@@ -432,13 +486,26 @@ impl Tape {
                 }
             }
             self.data_ready.notify_all();
+            // Park until demand runs ahead of the frontier, or stop.
+            loop {
+                if state.stop || state.eof {
+                    return;
+                }
+                if state.end < state.demand.saturating_add(TAPE_READ_AHEAD) {
+                    break;
+                }
+                state = self.more_demand.wait(state).unwrap();
+            }
+            drop(state);
+            read = source.read_chunk().map(Some);
         }
     }
 
     /// Stop the forerunner thread and join it. Must be called once decoding is
-    /// finished (the workers, which hold their own `Arc<Tape>`, are joined first),
-    /// so the thread releases its reference and the tape can be dropped.
-    fn shutdown(&self) {
+    /// finished (the readers, which hold their own `Arc<Tape>`, are joined
+    /// first), so the thread releases its reference and the tape can be
+    /// dropped.
+    pub(crate) fn shutdown(&self) {
         {
             let mut state = self.state.lock().unwrap();
             state.stop = true;
@@ -456,12 +523,59 @@ impl Tape {
 /// untouched, but reports exactly this offset — the point a serial decode would
 /// skip its input to. Used to start each worker's window without reading or
 /// seeking earlier input, and to tell the tape how much it may drop.
-fn first_needed_offset(spec: &Arc<DecoderSpec>, start_offset: u64) -> u64 {
+pub(crate) fn first_needed_offset(spec: &Arc<DecoderSpec>, start_offset: u64) -> u64 {
     let mut probe = Decoder::new(Arc::clone(spec), start_offset);
     probe.decode(&[], 0, false).0
 }
 
 // --- Worker thread ----------------------------------------------------------
+
+/// How far a worker may decode: it starts no decode step whose first needed
+/// sample lies past the horizon, so a worker only decodes the fields the
+/// stitch can use instead of running ahead into work thrown away when the
+/// next worker takes over. The orchestrator raises it when it needs more.
+struct Horizon {
+    limit: Mutex<u64>,
+    raised: Condvar,
+}
+
+impl Horizon {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit: Mutex::new(limit),
+            raised: Condvar::new(),
+        }
+    }
+
+    fn raise(&self, limit: u64) {
+        let mut current = self.limit.lock().unwrap();
+        if limit > *current {
+            *current = limit;
+            self.raised.notify_all();
+        }
+    }
+
+    /// Wake the worker to see its stop flag, raised before this call.
+    fn wake(&self) {
+        let _limit = self.limit.lock().unwrap();
+        self.raised.notify_all();
+    }
+
+    /// Block until `position` is within the horizon; false if `stop` was
+    /// raised first.
+    fn wait_for(&self, position: u64, stop: &AtomicBool) -> bool {
+        let mut limit = self.limit.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if position <= *limit {
+                return true;
+            }
+            limit = self.raised.wait(limit).unwrap();
+        }
+    }
+}
 
 enum WorkerMsg {
     Field(WriteableField),
@@ -487,23 +601,22 @@ fn decode_segment(
     tx: &SyncSender<WorkerMsg>,
     stop: &AtomicBool,
     consumed_pos: &AtomicU64,
+    horizon: &Horizon,
 ) -> Result<Option<DecoderMetadata>> {
     let mut decoder = Decoder::new(Arc::clone(spec), start_offset);
     let chunk = spec.readlen() + 4 * BLOCKSIZE;
     let mut window: Vec<f32> = Vec::new();
-    let mut read_buffer = vec![0.0f32; chunk];
     let mut base: u64 = start_needed;
     let mut meta_sent = false;
 
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if !horizon.wait_for(base, stop) {
             return Ok(None);
         }
         let frontier = base + window.len() as u64;
-        let Some((read, final_chunk)) = tape.read_into(frontier, &mut read_buffer, stop)? else {
+        let Some((_, final_chunk)) = tape.read_into(frontier, chunk, &mut window, stop)? else {
             return Ok(None);
         };
-        window.extend_from_slice(&read_buffer[..read]);
 
         let (consumed, fields) = decoder.decode(&window, base, final_chunk);
         if !meta_sent {
@@ -543,7 +656,7 @@ fn decode_segment(
 }
 
 /// The error for a worker thread's panic payload, carrying its message.
-fn panic_error(payload: Box<dyn Any + Send>) -> anyhow::Error {
+pub(crate) fn panic_error(payload: Box<dyn Any + Send>) -> anyhow::Error {
     let message = payload
         .downcast_ref::<&str>()
         .copied()
@@ -573,6 +686,11 @@ struct Worker {
     /// Shared tape, kept so [`Worker::shutdown`] can wake the worker if it is
     /// parked waiting for samples that will never come.
     tape: Arc<Tape>,
+    /// How far the worker may decode.
+    horizon: Arc<Horizon>,
+    /// How far past its progress the horizon is raised when the orchestrator
+    /// runs out of the worker's fields.
+    horizon_step: u64,
 }
 
 impl Worker {
@@ -582,6 +700,8 @@ impl Worker {
         start_offset: u64,
         start_needed: u64,
         capacity: usize,
+        horizon: u64,
+        horizon_step: u64,
     ) -> Self {
         let (tx, rx) = sync_channel(capacity);
         let stop = Arc::new(AtomicBool::new(false));
@@ -592,6 +712,8 @@ impl Worker {
         let tape = Arc::clone(tape);
         let worker_stop = Arc::clone(&stop);
         let worker_consumed = Arc::clone(&consumed);
+        let horizon = Arc::new(Horizon::new(horizon));
+        let worker_horizon = Arc::clone(&horizon);
         let handle = thread::spawn(move || {
             let outcome = decode_segment(
                 &spec,
@@ -601,6 +723,7 @@ impl Worker {
                 &tx,
                 &worker_stop,
                 &worker_consumed,
+                &worker_horizon,
             );
             // If we were stopped, the receiver is gone and the result is moot.
             if !worker_stop.load(Ordering::Relaxed) {
@@ -618,6 +741,8 @@ impl Worker {
             metadata: None,
             consumed,
             tape: worker_tape,
+            horizon,
+            horizon_step,
         }
     }
 
@@ -630,6 +755,8 @@ impl Worker {
         if self.finished {
             return false;
         }
+        self.horizon
+            .raise(self.consumed.load(Ordering::Relaxed) + self.horizon_step);
         loop {
             match self.rx.recv() {
                 Ok(WorkerMsg::Field(field)) => {
@@ -681,27 +808,44 @@ impl Worker {
         }
     }
 
-    /// Signal the worker to stop and join it. Dropping the receiver also unblocks
-    /// a worker parked on a full channel. A panic, or a failed outcome nothing
-    /// absorbed, is the error.
-    fn shutdown(mut self) -> Result<()> {
+    /// Signal the worker to stop without waiting for it: dropping the
+    /// receiver also unblocks a worker parked on a full channel. The returned
+    /// handle joins it.
+    fn retire(mut self) -> RetiredWorker {
         // Raised under the tape lock and followed by the wake-up, so a worker
         // checking the flag before parking in the tape sees it, and one already
-        // parked is woken (see `BufState::stop`); the dropped receiver below
-        // only unblocks one parked on a full send.
+        // parked is woken (see `BufState::stop`).
         {
             let _state = self.tape.state.lock().unwrap();
             self.stop.store(true, Ordering::Relaxed);
             self.tape.data_ready.notify_all();
         }
-        let handle = self.handle.take();
-        // Dropping the receiver closes the channel, unblocking a worker parked on
-        // a full send so the join below cannot hang.
-        drop(self.rx);
-        if let Some(handle) = handle {
+        self.horizon.wake();
+        RetiredWorker {
+            handle: self.handle.take(),
+            outcome: self.outcome.take(),
+        }
+    }
+}
+
+/// A worker told to stop, still finishing the field in hand.
+struct RetiredWorker {
+    handle: Option<JoinHandle<()>>,
+    outcome: Option<Result<Option<DecoderMetadata>>>,
+}
+
+impl RetiredWorker {
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Join the worker. A panic, or a failed outcome nothing absorbed, is the
+    /// error.
+    fn join(self) -> Result<()> {
+        if let Some(handle) = self.handle {
             handle.join().map_err(panic_error)?;
         }
-        match self.outcome.take() {
+        match self.outcome {
             Some(Err(error)) => Err(error),
             _ => Ok(()),
         }
@@ -709,6 +853,11 @@ impl Worker {
 }
 
 // --- Orchestrator -----------------------------------------------------------
+
+/// Fields past the overlap count a worker decodes into the next segment
+/// ahead of being asked: the next worker's lock-on field, the decoder's
+/// one-field predecode lag, and slack.
+const HORIZON_MARGIN_FIELDS: usize = 4;
 
 /// Stitches the output of several [`Worker`]s into a single in-order field
 /// stream written through `writer`.
@@ -725,6 +874,9 @@ struct MtOrchestrator<'a> {
     capacity: usize,
     /// Active workers keyed by segment index.
     pool: HashMap<u64, Worker>,
+    /// Workers told to stop and not yet joined: joining one right away would
+    /// hold up the output until it finished the field it was decoding.
+    retired: Vec<RetiredWorker>,
     /// Lowest segment index not yet assigned to a worker.
     next_unassigned: u64,
     /// The first sample `next_unassigned`'s worker will read (see
@@ -793,6 +945,11 @@ impl<'a> MtOrchestrator<'a> {
                 self.seg_start(seg),
                 self.next_unassigned_needed,
                 self.capacity,
+                // Its own segment, then into the next one as far as a stitch
+                // normally takes.
+                self.seg_start(seg + 1)
+                    + (self.mt.overlap_count + HORIZON_MARGIN_FIELDS) as u64 * self.spf,
+                self.mt.distance_size * self.spf,
             );
             self.pool.insert(seg, worker);
             self.next_unassigned += 1;
@@ -842,10 +999,14 @@ impl<'a> MtOrchestrator<'a> {
     }
 
     fn shutdown_worker(&mut self, seg: u64) -> Result<()> {
-        match self.pool.remove(&seg) {
-            Some(worker) => worker.shutdown(),
-            None => Ok(()),
+        if let Some(worker) = self.pool.remove(&seg) {
+            self.retired.push(worker.retire());
         }
+        let (finished, running) = std::mem::take(&mut self.retired)
+            .into_iter()
+            .partition::<Vec<_>, _>(RetiredWorker::is_finished);
+        self.retired = running;
+        finished.into_iter().try_for_each(RetiredWorker::join)
     }
 
     /// Advance `next`'s buffer to the field aligned with `file_loc` and report
@@ -887,8 +1048,12 @@ impl<'a> MtOrchestrator<'a> {
         // Tear down every still-running worker regardless of outcome; a
         // failure found there fails a decode that otherwise succeeded.
         let mut teardown = Ok(());
-        for (_, worker) in std::mem::take(&mut self.pool) {
-            teardown = teardown.and(worker.shutdown());
+        let pool = std::mem::take(&mut self.pool).into_values().map(Worker::retire);
+        for worker in pool.collect::<Vec<_>>() {
+            teardown = teardown.and(worker.join());
+        }
+        for worker in std::mem::take(&mut self.retired) {
+            teardown = teardown.and(worker.join());
         }
         result?;
         teardown?;
@@ -1050,6 +1215,7 @@ pub fn decode_all_mt(
         spf,
         capacity,
         pool: HashMap::new(),
+        retired: Vec::new(),
         next_unassigned: 0,
         next_unassigned_needed,
         committed: 0,

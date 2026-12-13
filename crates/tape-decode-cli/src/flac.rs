@@ -1,6 +1,6 @@
 //! FLAC input. symphonia reads the container and splits it into frames;
 //! [`frame`] decodes them to `f32` samples behind the same [`SampleSource`]
-//! interface as the raw formats. Signed integer FLAC samples are normalized
+//! interface as the raw formats, handing each job's buffer on as a chunk. Signed integer FLAC samples are normalized
 //! to ~[-1, 1], so a 16-bit FLAC reads identically to the equivalent raw
 //! `s16` capture. File-backed input seeks via symphonia's binary search;
 //! stdin can only skip forward by decoding.
@@ -19,10 +19,11 @@ use symphonia_core::codecs::CodecParameters;
 use symphonia_core::errors::{Error, SeekErrorKind};
 use symphonia_core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia_core::packet::Packet;
-use symphonia_core::io::{MediaSource, MediaSourceStream};
+use symphonia_core::io::MediaSourceStream;
 use symphonia_core::units::Timestamp;
 
-use crate::reader::SampleSource;
+use crate::readahead::ReadAhead;
+use crate::reader::{SampleSource, SpareBuffers};
 
 mod frame;
 
@@ -30,7 +31,7 @@ use frame::FrameDecoder;
 
 /// Decode `source` (a seekable file or a forward-only pipe) as a FLAC sample
 /// source.
-pub fn open(source: Box<dyn MediaSource>) -> Result<Box<dyn SampleSource>> {
+pub fn open(source: ReadAhead) -> Result<Box<dyn SampleSource>> {
     Ok(Box::new(FlacSource::new(source)?))
 }
 
@@ -54,10 +55,10 @@ type Decoded = (Vec<f32>, Result<()>);
 
 /// A decode thread's loop: decode each packet to normalized `f32` samples,
 /// until the source drops its job sender.
-fn decode_packets(decoder: FrameDecoder, jobs: Receiver<DecodeJob>) {
+fn decode_packets(decoder: FrameDecoder, jobs: Receiver<DecodeJob>, spares: &SpareBuffers) {
     for (packets, result) in jobs {
         let len = packets.iter().map(|packet| packet.dur.get() as usize).sum();
-        let mut samples = vec![0.0; len];
+        let mut samples = spares.take(len);
         let mut decoded_len = 0;
         let mut decoded = Ok(());
         for packet in &packets {
@@ -77,6 +78,7 @@ fn decode_packets(decoder: FrameDecoder, jobs: Receiver<DecodeJob>) {
 struct FlacSource {
     reader: FlacReader<'static>,
     track_id: u32,
+    spares: SpareBuffers,
     /// Job queues of the decode threads, taken in turn.
     decoders: Vec<SyncSender<DecodeJob>>,
     next_decoder: usize,
@@ -100,9 +102,9 @@ struct FlacSource {
 }
 
 impl FlacSource {
-    fn new(source: Box<dyn MediaSource>) -> Result<Self> {
+    fn new(source: ReadAhead) -> Result<Self> {
         let seekable = source.is_seekable();
-        let mss = MediaSourceStream::new(source, Default::default());
+        let mss = MediaSourceStream::new(Box::new(source), Default::default());
         let reader =
             FlacReader::try_new(mss, FormatOptions::default()).context("failed to read FLAC")?;
 
@@ -128,10 +130,12 @@ impl FlacSource {
             bail!("only mono FLAC input is supported, found {channels} channels");
         }
 
+        let spares = SpareBuffers::default();
         let decoders = (0..decode_threads())
             .map(|_| {
                 let (jobs_tx, jobs) = sync_channel(JOBS_IN_FLIGHT_PER_THREAD);
-                thread::spawn(move || decode_packets(FrameDecoder::new(bits), jobs));
+                let spares = spares.clone();
+                thread::spawn(move || decode_packets(FrameDecoder::new(bits), jobs, &spares));
                 jobs_tx
             })
             .collect();
@@ -139,6 +143,7 @@ impl FlacSource {
         Ok(Self {
             reader,
             track_id,
+            spares,
             decoders,
             next_decoder: 0,
             in_flight: VecDeque::new(),
@@ -234,20 +239,20 @@ impl FlacSource {
 }
 
 impl SampleSource for FlacSource {
-    fn read(&mut self, out: &mut [f32]) -> Result<usize> {
-        let mut written = 0;
-        while written < out.len() {
-            if !self.fill()? {
-                break;
-            }
-            let avail = &self.pending[self.pending_pos..];
-            let n = avail.len().min(out.len() - written);
-            out[written..written + n].copy_from_slice(&avail[..n]);
-            self.pending_pos += n;
-            written += n;
+    fn read_chunk(&mut self) -> Result<Vec<f32>> {
+        if !self.fill()? {
+            return Ok(Vec::new());
         }
-        self.position += written as u64;
-        Ok(written)
+        let mut samples = std::mem::take(&mut self.pending);
+        // Only the job a seek lands in starts part way.
+        samples.drain(..self.pending_pos);
+        self.pending_pos = 0;
+        self.position += samples.len() as u64;
+        Ok(samples)
+    }
+
+    fn spares(&self) -> &SpareBuffers {
+        &self.spares
     }
 
     fn is_seekable(&self) -> bool {

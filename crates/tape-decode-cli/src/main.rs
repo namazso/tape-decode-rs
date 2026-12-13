@@ -5,6 +5,7 @@ mod flac;
 mod metadata;
 mod os;
 mod profiles;
+mod readahead;
 mod reader;
 mod writer;
 
