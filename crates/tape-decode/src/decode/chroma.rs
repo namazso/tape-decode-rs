@@ -1,5 +1,4 @@
 use super::*;
-use crate::spec::next_fast_len;
 use realfft::RealFftPlanner;
 use rustfft::num_complex::Complex64;
 
@@ -348,7 +347,7 @@ impl ChromaFftFilter {
 
     /// For fields of `len` samples at four samples per subcarrier cycle.
     pub(crate) fn new(len: usize, fsc_hz: f64, color_under_hz: f64) -> Self {
-        let n = next_fast_len(len + 2 * Self::PAD);
+        let n = (len + 2 * Self::PAD).next_power_of_two();
         let exponent = 2 * Self::ORDER;
         // The upper width that puts the sum product at the attenuation:
         // exp(-(2 color_under / bw)^exponent) = 10^(-dB / 20).
