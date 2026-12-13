@@ -132,7 +132,7 @@ pub(crate) fn detect_dropouts_rf(
     merge_threshold: isize,
     min_length: isize,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let env: &[f32] = &field.data.video.envelope;
+    let env: &[f32] = field.data.video.envelope();
     let linelocs = field
         .linelocs
         .as_ref()

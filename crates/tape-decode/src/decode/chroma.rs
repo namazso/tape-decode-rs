@@ -474,16 +474,21 @@ fn comb_c(data: &mut [f32], line_len: usize, line_distance: usize) {
     }
 }
 
-fn process_chroma_internal(
-    field: &mut DecodedField,
-    spec: &DecoderSpec,
-    mut conversion_lo: Option<&mut ConversionLoState>,
-) -> Vec<u16> {
-    let burst_start_line = field.burst_start_line();
-    if burst_start_line == -1 {
-        return vec![ZERO_LEVEL; field.outlinecount * field.outlinelen];
-    }
+/// A field's chroma before its upconversion: time-base corrected, or blank
+/// under the color killer.
+pub(super) enum ChromaTbc {
+    Killed,
+    Corrected(Vec<f32>),
+}
 
+/// Time-base correct the field's chroma, `None` without chroma output.
+pub(super) fn tbc_chroma(field: &mut DecodedField, spec: &DecoderSpec) -> Option<ChromaTbc> {
+    if spec.color_system == ColorSystem::Monochrome || !spec.chroma_output {
+        return None;
+    }
+    if field.burst_start_line() == -1 {
+        return Some(ChromaTbc::Killed);
+    }
     // Color-framed chroma is resampled fsc / (2 pi color_under) * 4 samples
     // late to undo the group delay of the color-under heterodyne filtering.
     let shift = if color_framed(spec, field) {
@@ -491,22 +496,48 @@ fn process_chroma_internal(
     } else {
         0.0
     };
-    let mut chroma = downscale_raw_vec(field, &spec.sinc_lut, true, shift, None);
-    if let Some(lo) = conversion_lo
-        .as_deref_mut()
-        .filter(|_| spec.rf_secam_carrier_servo)
-    {
-        // Measure the rest carrier pair on the late back porch, 3.7 to 0.3 us
-        // before active video starts.
-        let active_start_px = usectooutpx(spec, spec.sys_active_video_us[0]) as isize;
-        let porch = (active_start_px - 65, active_start_px - 5);
-        if let Some(offset) =
-            secam_under_carrier_offset(spec, &chroma, field.outlinecount, field.outlinelen, porch)
-        {
-            lo.servo_avg.push(offset);
-            tracing::debug!(offset_hz = offset, "SECAM carrier servo measurement");
-        }
+    Some(ChromaTbc::Corrected(downscale_raw_vec(
+        field,
+        &spec.sinc_lut,
+        true,
+        shift,
+        None,
+    )))
+}
+
+/// The ME-SECAM carrier servo's measurement of the field's rest carrier
+/// pair offset in Hz, on the late back porch 3.7 to 0.3 us before active
+/// video starts; `None` without the servo or a reliable pair.
+pub(super) fn secam_servo_offset(
+    field: &DecodedField,
+    spec: &DecoderSpec,
+    chroma: &[f32],
+) -> Option<f64> {
+    if spec.decoder_chroma_conversion_lo.is_none() || !spec.rf_secam_carrier_servo {
+        return None;
     }
+    let active_start_px = usectooutpx(spec, spec.sys_active_video_us[0]) as isize;
+    let porch = (active_start_px - 65, active_start_px - 5);
+    let offset =
+        secam_under_carrier_offset(spec, chroma, field.outlinecount, field.outlinelen, porch)?;
+    tracing::debug!(offset_hz = offset, "SECAM carrier servo measurement");
+    Some(offset)
+}
+
+/// Upconvert, filter and encode the time-base corrected chroma. `carrier`
+/// is the ME-SECAM conversion carrier of the field (see
+/// [`ConversionLoState::advance`]); other formats upconvert with the field's
+/// own heterodyne.
+pub(super) fn finish_chroma(
+    field: &DecodedField,
+    spec: &DecoderSpec,
+    tbc: ChromaTbc,
+    carrier: Option<&ChromaCarrier>,
+) -> Vec<u16> {
+    let mut chroma = match tbc {
+        ChromaTbc::Killed => return vec![ZERO_LEVEL; field.outlinecount * field.outlinelen],
+        ChromaTbc::Corrected(chroma) => chroma,
+    };
     if let Some(mult) = spec.decoder_chroma_carrier_mult {
         let restored = secam::process_chroma(field, spec, &chroma, mult);
         return encode_chroma(&restored);
@@ -516,6 +547,7 @@ fn process_chroma_internal(
         burst_deemphasis(&mut chroma, field.outlinelen, spec.burst_area)
     }
 
+    let burst_start_line = field.burst_start_line();
     let phase_sequence = &field
         .burst_lock
         .as_ref()
@@ -531,7 +563,11 @@ fn process_chroma_internal(
         );
         chroma
     } else {
-        let secam_heterodyne = conversion_lo.map(|lo| lo.heterodyne(spec, chroma.len()));
+        let secam_heterodyne = spec.decoder_chroma_conversion_lo.map(|_| {
+            carrier
+                .expect("a conversion LO upconverts with the field's carrier")
+                .heterodyne(spec)
+        });
         let chroma_heterodyne = secam_heterodyne
             .as_deref()
             .unwrap_or_else(|| field.heterodyne(spec));
@@ -584,17 +620,6 @@ fn process_chroma_internal(
     }
 
     encode_chroma(&uphet)
-}
-
-pub(crate) fn decode_chroma(
-    field: &mut DecodedField,
-    spec: &DecoderSpec,
-    conversion_lo: Option<&mut ConversionLoState>,
-) -> Option<Vec<u16>> {
-    if spec.color_system == ColorSystem::Monochrome || !spec.chroma_output {
-        return None;
-    }
-    Some(process_chroma_internal(field, spec, conversion_lo))
 }
 
 /// Analytic signal of `data` (its Hilbert transform as the imaginary part)

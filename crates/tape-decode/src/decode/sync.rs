@@ -1591,7 +1591,7 @@ fn try_get_pulses_core(
         fallback = get_line0_fallback(
             &valid_samples,
             raw_pulses,
-            &field.data.video.demod_05,
+            field.data.video.demod_05(),
             vsync,
             field.inlinelen,
             frame_lines,
@@ -1660,7 +1660,7 @@ pub(crate) struct PulseResult {
 
 /// Sync pulses of a field, with the sync tip and blanking levels they were
 /// sliced between.
-struct SyncPulses {
+pub(super) struct SyncPulses {
     pulses: Vec<PulseSample>,
     sync_level: f32,
     blank_level: f32,
@@ -1824,7 +1824,7 @@ fn grid_support(falls: &[usize], line_len: f64) -> Vec<usize> {
 /// measured levels, keeping the pulses at half-line spacings from the
 /// hsync-width pulses that fit each other's grid, so the pulses of another
 /// recording across a gap or an overlap are dropped.
-fn find_sync_pulses(
+pub(super) fn find_sync_pulses(
     spec: &DecoderSpec,
     demod_05: &[f32],
     estimates: Option<(f32, f32)>,
@@ -1963,13 +1963,18 @@ pub(crate) fn try_get_pulses(
     spec: &DecoderSpec,
     inter_field_state: &InterFieldState,
     do_level_detect: bool,
+    detected: Option<SyncPulses>,
 ) -> Option<PulseResult> {
-    // Without level detection the field is sliced between the working levels.
-    let estimates = (!do_level_detect).then(|| {
+    // `detected` is the field's pulse search with level detection when it was
+    // already made; without level detection the field is sliced between the
+    // working levels.
+    let found = if do_level_detect {
+        detected.unwrap_or_else(|| find_sync_pulses(spec, field.data.video.demod_05(), None))
+    } else {
         let levels = inter_field_state.levels;
-        (levels.iretohz(spec.sys_vsync_ire), levels.ire0)
-    });
-    let found = find_sync_pulses(spec, &field.data.video.demod_05, estimates);
+        let estimates = (levels.iretohz(spec.sys_vsync_ire), levels.ire0);
+        find_sync_pulses(spec, field.data.video.demod_05(), Some(estimates))
+    };
 
     let mut levels = inter_field_state.levels;
     let adjust = spec.rf_ire0_adjust;
