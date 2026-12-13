@@ -53,7 +53,10 @@ struct Ahead {
 
 impl ReadAhead {
     pub fn new(file: File) -> Self {
-        let metadata = file.metadata().ok().filter(|metadata| metadata.is_file());
+        let len = crate::os::is_regular_file(&file)
+            .then(|| file.metadata().ok())
+            .flatten()
+            .map(|metadata| metadata.len());
         let mut input = Self {
             file: Some(file),
             ahead: None,
@@ -61,8 +64,8 @@ impl ReadAhead {
             block_pos: 0,
             position: 0,
             run: 0,
-            seekable: metadata.is_some(),
-            len: metadata.map(|metadata| metadata.len()),
+            seekable: len.is_some(),
+            len,
             failure: None,
         };
         // A pipe is only ever streamed.
