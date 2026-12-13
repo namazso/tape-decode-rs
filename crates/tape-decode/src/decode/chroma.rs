@@ -90,6 +90,8 @@ fn chroma_automatic_gain(
 
     let mut noise_sum = 0.0f32;
     let mut noise_lines = 0usize;
+    let mut tip = Vec::new();
+    let mut deviations = Vec::new();
     for (i, entry) in phase_sequence.iter().enumerate() {
         let (start, end) = line_bounds(field, entry.line_number);
         if !has_color(entry) {
@@ -99,7 +101,9 @@ fn chroma_automatic_gain(
         let gain_start = smoothed_gains[i];
         let gain_end = smoothed_gains.get(i + 1).copied().unwrap_or(gain_start);
         let gain_step = (gain_end - gain_start) / (end - start) as f32;
-        for (j, sample) in chroma[start..end].iter_mut().enumerate() {
+        // A u32 index converts to f32 as exactly as a usize one, and
+        // vectorizes.
+        for (j, sample) in (0u32..).zip(&mut chroma[start..end]) {
             *sample *= gain_start + j as f32 * gain_step;
         }
 
@@ -107,8 +111,11 @@ fn chroma_automatic_gain(
         if window.is_empty() {
             continue;
         }
-        let median = median_from_values(&mut window.to_vec());
-        let mut deviations: Vec<f32> = window.iter().map(|&v| (v - median).abs()).collect();
+        tip.clear();
+        tip.extend_from_slice(window);
+        let median = median_from_values(&mut tip);
+        deviations.clear();
+        deviations.extend(window.iter().map(|&v| (v - median).abs()));
         noise_sum += median_from_values(&mut deviations) * MAD_TO_SIGMA;
         noise_lines += 1;
     }
@@ -147,31 +154,77 @@ fn chroma_transient_improvement(
     let gate = noise_floor * (width as f32).sqrt();
     let end = line_len.saturating_sub(radius + 1);
     let mut source = vec![0.0f32; line_len];
+    let mut distance = vec![0.0f32; line_len];
     for line in chroma.chunks_exact_mut(line_len) {
         for pass in 0..PASSES {
             let mix = mix * DECAY.powi(pass as i32);
             source.copy_from_slice(line);
-            for s in radius + 1..end {
-                let (i_now, q_now) = (source[s], source[s - 1]);
-                let (i_past, q_past) = (source[s - radius], source[s - radius - 1]);
-                let (i_next, q_next) = (source[s + radius], source[s + radius - 1]);
-                let dist_back = ((i_now - i_past).powi(2) + (q_now - q_past).powi(2)).sqrt();
-                let dist_forward = ((i_next - i_now).powi(2) + (q_next - q_now).powi(2)).sqrt();
-                let total = dist_back + dist_forward;
-                if total <= gate {
-                    continue;
-                }
-                let progress = dist_back / total;
-                let (weight, from, to) = if progress < 0.5 {
-                    (4.0 * progress * progress, i_past, i_now)
-                } else {
-                    let remaining = 1.0 - progress;
-                    (1.0 - 4.0 * remaining * remaining, i_now, i_next)
-                };
-                let target = from + weight * (to - from);
-                line[s] = i_now + mix * (target - i_now);
+            if end <= radius + 1 {
+                continue;
             }
+            let count = end - (radius + 1);
+            let at = |offset: usize| &source[offset..offset + count + radius];
+            // `distance[m]` is the vector distance between the pair at
+            // `m + radius + 1` and the pair `radius` back: the distance back
+            // of sample `m` and the distance forward of sample `m - radius`.
+            let distance = &mut distance[..count + radius];
+            let (i_ahead, q_ahead, i_behind, q_behind) = (at(radius + 1), at(radius), at(1), at(0));
+            for ((((distance, &i_ahead), &q_ahead), &i_behind), &q_behind) in distance
+                .iter_mut()
+                .zip(i_ahead)
+                .zip(q_ahead)
+                .zip(i_behind)
+                .zip(q_behind)
+            {
+                *distance = ((i_ahead - i_behind).powi(2) + (q_ahead - q_behind).powi(2)).sqrt();
+            }
+            let at = |offset: usize| &source[offset..offset + count];
+            cti_pull(
+                &mut line[radius + 1..end],
+                (at(radius + 1), at(1), at(2 * radius + 1)),
+                (&distance[..count], &distance[radius..]),
+                mix,
+                gate,
+            );
         }
+    }
+}
+
+/// One CTI pass over a line's walk: each sample `i_now`, between `i_past`
+/// and `i_next`, `dist_back` from the one and `dist_forward` from the other.
+fn cti_pull(
+    out: &mut [f32],
+    (i_now, i_past, i_next): (&[f32], &[f32], &[f32]),
+    (dist_back, dist_forward): (&[f32], &[f32]),
+    mix: f32,
+    gate: f32,
+) {
+    let samples = i_now
+        .iter()
+        .zip(i_past)
+        .zip(i_next)
+        .zip(dist_back)
+        .zip(dist_forward);
+    for (out, ((((&i_now, &i_past), &i_next), &dist_back), &dist_forward)) in
+        out.iter_mut().zip(samples)
+    {
+        let total = dist_back + dist_forward;
+        let progress = dist_back / total;
+        let remaining = 1.0 - progress;
+        let early = progress < 0.5;
+        let weight = if early {
+            4.0 * progress * progress
+        } else {
+            1.0 - 4.0 * remaining * remaining
+        };
+        // Every sample is computed and the gate selects the result, so the
+        // walk has no branches and vectorizes. Plain selects of the
+        // neighbours would turn into loads under branches.
+        let from = std::hint::select_unpredictable(early, i_past, i_now);
+        let to = std::hint::select_unpredictable(early, i_now, i_next);
+        let target = from + weight * (to - from);
+        let pulled = i_now + mix * (target - i_now);
+        *out = if total <= gate { i_now } else { pulled };
     }
 }
 
@@ -223,19 +276,38 @@ fn upconvert_chroma_phase_comp(
     let step = FRAC_PI_2 * (1.0 + field.chroma_carrier / (spec.sys_fsc_mhz * 1e6));
     let phasor_step = Complex64::from_polar(1.0, step);
 
-    for entry in phase_sequence {
-        let (start, end) = line_bounds(field, entry.line_number);
-        let theta_0 = step * start as f64
-            + entry.heterodyne_phase as f64 * FRAC_PI_2
-            + f64::from(target_phase + entry.burst.phase).to_radians();
-        let dc = f64::from(entry.burst.dc);
-
-        // Walk the phasor exp(i theta_k) instead of evaluating the cosine per
-        // sample.
-        let mut phasor = Complex64::from_polar(1.0, theta_0);
-        for sample in &mut chroma[start..end] {
-            *sample = (f64::from(*sample) * -phasor.re - dc) as f32;
-            phasor *= phasor_step;
+    // Walk the phasor exp(i theta_k) instead of evaluating the cosine per
+    // sample. Each line's walk is a serial chain of complex products, so
+    // `LANES` lines walk together to keep independent chains in flight; the
+    // negated real parts land interleaved per sample, `LANES` to a row.
+    const LANES: usize = 16;
+    let line_len = field.outlinelen;
+    let mut neg_re = vec![[0.0f64; LANES]; line_len];
+    for entries in phase_sequence.chunks(LANES) {
+        let mut re = [1.0f64; LANES];
+        let mut im = [0.0f64; LANES];
+        for (lane, entry) in entries.iter().enumerate() {
+            let (start, _) = line_bounds(field, entry.line_number);
+            let theta_0 = step * start as f64
+                + entry.heterodyne_phase as f64 * FRAC_PI_2
+                + f64::from(target_phase + entry.burst.phase).to_radians();
+            let phasor = Complex64::from_polar(1.0, theta_0);
+            (re[lane], im[lane]) = (phasor.re, phasor.im);
+        }
+        for row in &mut neg_re {
+            for lane in 0..LANES {
+                row[lane] = -re[lane];
+                let next_re = re[lane] * phasor_step.re - im[lane] * phasor_step.im;
+                im[lane] = im[lane] * phasor_step.re + re[lane] * phasor_step.im;
+                re[lane] = next_re;
+            }
+        }
+        for (lane, entry) in entries.iter().enumerate() {
+            let (start, end) = line_bounds(field, entry.line_number);
+            let dc = f64::from(entry.burst.dc);
+            for (sample, row) in chroma[start..end].iter_mut().zip(&neg_re) {
+                *sample = (f64::from(*sample) * row[lane] - dc) as f32;
+            }
         }
     }
 }
@@ -303,7 +375,8 @@ impl ChromaFftFilter {
         }
     }
 
-    fn apply(&self, chroma: &[f32]) -> Vec<f32> {
+    /// Filters `chroma` in place.
+    fn apply(&self, chroma: &mut [f32]) {
         let n = self.r2c.len();
         let len = chroma.len();
         let pad_left = n.saturating_sub(len) / 2;
@@ -312,33 +385,54 @@ impl ChromaFftFilter {
             len + 2 * Self::PAD <= n && pad_right < len,
             "chroma of {len} samples does not fit the {n}-sample filter sized for the field"
         );
-        let mut padded = Vec::with_capacity(n);
-        padded.extend((1..=pad_left).rev().map(|i| chroma[i]));
-        padded.extend_from_slice(chroma);
-        padded.extend((0..pad_right).map(|i| chroma[len - 2 - i]));
+        FFT_BUFFERS.with_borrow_mut(|buffers| {
+            let FftBuffers {
+                padded,
+                spectrum,
+                scratch,
+            } = buffers;
+            padded.clear();
+            padded.extend((1..=pad_left).rev().map(|i| chroma[i]));
+            padded.extend_from_slice(chroma);
+            padded.extend((0..pad_right).map(|i| chroma[len - 2 - i]));
+            spectrum.resize(n / 2 + 1, Complex32::default());
+            let scratch_len = self.r2c.get_scratch_len().max(self.c2r.get_scratch_len());
+            scratch.resize(scratch_len, Complex32::default());
 
-        let mut spectrum = self.r2c.make_output_vec();
-        self.r2c
-            .process(&mut padded, &mut spectrum)
-            .expect("r2c forward FFT failed");
-        for (bin, &gain) in spectrum.iter_mut().zip(&self.mask) {
-            *bin *= gain;
-        }
-        // The c2r transform rejects imaginary residue on the DC and Nyquist
-        // bins.
-        spectrum[0].im = 0.0;
-        if n.is_multiple_of(2) {
-            spectrum[n / 2].im = 0.0;
-        }
-        self.c2r
-            .process(&mut spectrum, &mut padded)
-            .expect("c2r inverse FFT failed");
-        let scale = 1.0 / n as f32;
-        padded[pad_left..pad_left + len]
-            .iter()
-            .map(|&sample| sample * scale)
-            .collect()
+            self.r2c
+                .process_with_scratch(padded, spectrum, &mut scratch[..self.r2c.get_scratch_len()])
+                .expect("r2c forward FFT failed");
+            for (bin, &gain) in spectrum.iter_mut().zip(&self.mask) {
+                *bin *= gain;
+            }
+            // The c2r transform rejects imaginary residue on the DC and
+            // Nyquist bins.
+            spectrum[0].im = 0.0;
+            if n.is_multiple_of(2) {
+                spectrum[n / 2].im = 0.0;
+            }
+            self.c2r
+                .process_with_scratch(spectrum, padded, &mut scratch[..self.c2r.get_scratch_len()])
+                .expect("c2r inverse FFT failed");
+            let scale = 1.0 / n as f32;
+            for (out, &sample) in chroma.iter_mut().zip(&padded[pad_left..pad_left + len]) {
+                *out = sample * scale;
+            }
+        });
     }
+}
+
+/// Transform buffers of the chroma filter, reused across fields: fresh
+/// field-sized buffers would be fresh pages from the system every time.
+#[derive(Default)]
+struct FftBuffers {
+    padded: Vec<f32>,
+    spectrum: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+}
+
+thread_local! {
+    static FFT_BUFFERS: std::cell::RefCell<FftBuffers> = std::cell::RefCell::default();
 }
 
 fn comb_c(data: &mut [f32], line_len: usize, line_distance: usize) {
@@ -450,10 +544,10 @@ fn process_chroma_internal(
     // at fsc, so the fsc-anchored mask would ride ~106 kHz high on it and
     // lose the tight top edge that suppresses high-side FM splatter from
     // saturated transitions.
-    uphet = match &spec.chroma_fft_filter {
-        Some(filter) => filter.apply(&uphet),
-        None => sosfiltfilt_f32(&spec.chroma_filter_final, &uphet),
-    };
+    match &spec.chroma_fft_filter {
+        Some(filter) => filter.apply(&mut uphet),
+        None => uphet = sosfiltfilt_f32(&spec.chroma_filter_final, &uphet),
+    }
 
     if let Some(sos) = spec.chroma_filter_deemphasis.as_ref() {
         uphet = sosfilt_f32(sos, &uphet);
