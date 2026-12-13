@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{anyhow, bail, Result};
-use tape_decode::{Decoder, DecoderMetadata, DecoderSpec, LumaOutput, WriteableField, BLOCKSIZE};
+use tape_decode::{
+    Decoder, DecoderMetadata, DecoderSpec, LumaOutput, RawBlock, WriteableField, BLOCKSIZE,
+};
 
 use crate::reader::{DecodeReader, SpareBuffers};
 use crate::writer::DecodeWriter;
@@ -315,6 +317,19 @@ impl BufState {
         }
         (to.max(from) - from) as usize
     }
+
+    /// The `BLOCKSIZE` samples from `from`, which are buffered: shared when
+    /// they lie within one chunk, copied otherwise.
+    fn block(&self, from: u64) -> RawBlock {
+        let chunk = &self.chunks[self.chunk_index(from)];
+        let offset = (from - chunk.start) as usize;
+        if offset + BLOCKSIZE <= chunk.samples.len() {
+            return RawBlock::shared(Arc::clone(&chunk.samples), offset);
+        }
+        let mut samples = Vec::with_capacity(BLOCKSIZE);
+        self.append_to(from, BLOCKSIZE, &mut samples);
+        RawBlock::owned(samples)
+    }
 }
 
 impl Tape {
@@ -351,6 +366,12 @@ impl Tape {
     /// Total input length in samples, or `None` until the source hits EOF.
     fn known_len(&self) -> Option<u64> {
         self.state.lock().unwrap().len
+    }
+
+    /// The input error that ended the stream, if one did.
+    pub(crate) fn failure(&self) -> Option<anyhow::Error> {
+        let state = self.state.lock().unwrap();
+        state.error.as_ref().map(|message| anyhow!("{message}"))
     }
 
     /// Register a reader by its progress counter, before it reads: the tape
@@ -454,6 +475,19 @@ impl Tape {
         })
     }
 
+    /// The `BLOCKSIZE` samples from `from`, waiting until they are buffered;
+    /// `None` when the input ends short of them or fails, once `stop` is
+    /// raised, or once the samples are dropped (the reader need not be
+    /// registered).
+    pub(crate) fn block(&self, from: u64, stop: &AtomicBool) -> Option<RawBlock> {
+        self.wait_for(from, BLOCKSIZE, stop, true, |state, ended| {
+            (!ended).then(|| state.block(from))
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
     /// The forerunner thread body: own the source, seek it to `first` (the
     /// first sample any reader needs), and stream it forward into the shared
     /// buffer, keeping the frontier `TAPE_READ_AHEAD` ahead of the furthest
@@ -499,6 +533,13 @@ impl Tape {
             drop(state);
             read = source.read_chunk().map(Some);
         }
+    }
+
+    /// Wake every reader waiting for input to see its stop flag, raised
+    /// before this call.
+    pub(crate) fn wake_readers(&self) {
+        let _state = self.state.lock().unwrap();
+        self.data_ready.notify_all();
     }
 
     /// Stop the forerunner thread and join it. Must be called once decoding is

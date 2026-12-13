@@ -4,6 +4,7 @@ mod fields_match;
 mod flac;
 mod metadata;
 mod os;
+mod pipeline;
 mod profiles;
 mod readahead;
 mod reader;

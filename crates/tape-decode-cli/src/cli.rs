@@ -573,6 +573,8 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
     // inputs) and take `start_offset` directly.
     if cli.mt_threads == 0 {
         decode_all(&mut reader, &mut writer, spec, start_offset)?;
+    } else if std::env::var_os("TD_PIPELINE").is_some() {
+        crate::pipeline::decode_all_pipeline(reader, &mut writer, spec, cli.mt_threads, start_offset)?;
     } else {
         let mt = MtParams {
             threads: cli.mt_threads,
