@@ -1,5 +1,5 @@
 use super::select_ranks_by_key;
-use lanes::{fold, Lanes};
+use lanes::Quarters;
 
 // Full-field wow factors are large; fixed-point keeps the buffer at 4 bytes per
 // sample without losing the precision needed by the level-adjust pass.
@@ -81,16 +81,21 @@ const SINC_TAPS_AFTER: usize = SINC_TAPS - SINC_TAPS_BEFORE;
 // resolution while the table stays cache resident.
 const SINC_PHASES: usize = 1 << 12;
 
-// One phase's weights; 64-byte aligned so a row is exactly one cache line.
-#[repr(align(64))]
+/// One phase's weights and their step to the next phase's, which the lerp
+/// between adjacent phases scales; 128-byte aligned so a phase is exactly one
+/// cache line.
+#[repr(align(128))]
 #[derive(Clone, Copy)]
-struct SincRow([f32; SINC_TAPS]);
+struct SincPhase {
+    weights: [f32; SINC_TAPS],
+    step: [f32; SINC_TAPS],
+}
 
 /// Windowed-sinc resampling weights tabulated per sub-sample phase, each row
-/// normalized to unit sum. The extra row for phase 1.0 lets the lerp between
-/// adjacent rows run without a bounds check on the upper row.
+/// normalized to unit sum, with the step to the next row (the row for phase
+/// 1.0 after the last) precomputed for the lerp between them.
 pub(crate) struct SincLut {
-    rows: Vec<SincRow>,
+    phases: Box<[SincPhase; SINC_PHASES]>,
 }
 
 impl SincLut {
@@ -105,18 +110,27 @@ impl SincLut {
                 *weight = sinc(x) * kaiser(x, half_width, KAISER_BETA, i0_beta);
             }
             let sum: f64 = weights.iter().sum();
-            SincRow(weights.map(|weight| (weight / sum) as f32))
+            weights.map(|weight| (weight / sum) as f32)
         };
         // The kernel is even, so phase 1 - p is phase p with the taps reversed.
-        let mut rows = vec![SincRow([0.0; SINC_TAPS]); SINC_PHASES + 1];
+        let mut rows = vec![[0.0; SINC_TAPS]; SINC_PHASES + 1];
         for index in 0..=SINC_PHASES / 2 {
             let lower = row(index as f64 / SINC_PHASES as f64);
-            let mut upper = lower.0;
+            let mut upper = lower;
             upper.reverse();
             rows[index] = lower;
-            rows[SINC_PHASES - index] = SincRow(upper);
+            rows[SINC_PHASES - index] = upper;
         }
-        Self { rows }
+        let phases = rows
+            .windows(2)
+            .map(|pair| SincPhase {
+                weights: pair[0],
+                step: std::array::from_fn(|tap| pair[1][tap] - pair[0][tap]),
+            })
+            .collect::<Box<[SincPhase]>>();
+        Self {
+            phases: phases.try_into().ok().expect("one entry per phase"),
+        }
     }
 
     /// Source coordinate range whose tap window stays inside a buffer of
@@ -129,181 +143,165 @@ impl SincLut {
     /// Resample `buf` at `coord`, which must lie within `coord_bounds`.
     #[inline(always)]
     fn resample(&self, buf: &[f32], coord: f64) -> f32 {
-        lanes::sum(self.tap_products(buf, split_coord(coord)))
+        let (phase_int, alpha) = split_coord(coord);
+        lanes::finish_sum(self.quarter_sums(buf, phase_int, alpha))
     }
 
-    /// The window of `buf` at `start`, weighted by row `phase` lerped towards
-    /// the next row by `alpha`.
+    /// The window of `buf` at the integer part of the coordinate in phase
+    /// units `phase_int`, weighted by the row of its phase lerped towards the
+    /// next row by `alpha`, and summed down to quarters.
     #[inline(always)]
-    fn tap_products(&self, buf: &[f32], (start, phase, alpha): (usize, usize, f32)) -> Lanes {
+    fn quarter_sums(&self, buf: &[f32], phase_int: u64, alpha: f32) -> Quarters {
+        let start = (phase_int / SINC_PHASES as u64) as usize - SINC_TAPS_BEFORE;
         let window = buf[start..start + SINC_TAPS].try_into().unwrap();
-        lanes::tap_products(window, &self.rows[phase].0, &self.rows[phase + 1].0, alpha)
+        let row = &self.phases[(phase_int % SINC_PHASES as u64) as usize];
+        lanes::quarter_sums(window, &row.weights, &row.step, alpha)
     }
 
-    /// Resample `buf` at each coordinate, all within `coord_bounds`. The
-    /// windows' products are reduced together: every fold halves each
-    /// output's partial sums, pairing them as `sum` pairs a single window's,
-    /// so the outputs equal `resample`'s.
+    /// Resample `buf` at each coordinate, all within `coord_bounds`, as
+    /// `resample` does: every window's products are summed down to quarters
+    /// on their own, and the last two halvings run for four outputs at once.
     #[inline(always)]
-    fn resample_batch(
-        &self,
-        buf: &[f32],
-        coords: &[f64; RESAMPLE_BATCH],
-        out: &mut [f32; RESAMPLE_BATCH],
-    ) {
-        let mut taps = [(0, 0, 0.0); RESAMPLE_BATCH];
-        for (tap, &coord) in taps.iter_mut().zip(coords) {
-            *tap = split_coord(coord);
+    fn resample_batch(&self, buf: &[f32], coords: &[f64; RESAMPLE_BATCH]) -> [f32; RESAMPLE_BATCH] {
+        // One pass per step, so that each vectorizes across the batch.
+        let mut phase_coords = [0.0f64; RESAMPLE_BATCH];
+        for (phase_coord, &coord) in phase_coords.iter_mut().zip(coords) {
+            *phase_coord = coord * SINC_PHASES as f64;
         }
-        let mut pairs = [Lanes::default(); 8];
-        for (pair, taps) in pairs.iter_mut().zip(taps.chunks_exact(2)) {
-            *pair = fold::<8>(
-                self.tap_products(buf, taps[0]),
-                self.tap_products(buf, taps[1]),
-            );
+        let mut phase_ints = [0u64; RESAMPLE_BATCH];
+        for (phase_int, &phase_coord) in phase_ints.iter_mut().zip(&phase_coords) {
+            *phase_int = phase_coord as u64;
         }
-        let quads = [
-            fold::<4>(pairs[0], pairs[1]),
-            fold::<4>(pairs[2], pairs[3]),
-            fold::<4>(pairs[4], pairs[5]),
-            fold::<4>(pairs[6], pairs[7]),
-        ];
-        let octets = [fold::<2>(quads[0], quads[1]), fold::<2>(quads[2], quads[3])];
-        out.copy_from_slice(fold::<1>(octets[0], octets[1]).as_ref());
+        let mut alphas = [0.0f32; RESAMPLE_BATCH];
+        for j in 0..RESAMPLE_BATCH {
+            alphas[j] = (phase_coords[j] - phase_ints[j] as f64) as f32;
+        }
+        lanes::batch_sums(|j| self.quarter_sums(buf, phase_ints[j], alphas[j]))
     }
 }
 
-/// Outputs the batched resampler produces per call: the folds halve every
-/// output's partial sums until one vector holds an output per lane.
-const RESAMPLE_BATCH: usize = SINC_TAPS;
+/// Outputs the batched resampler produces per call, a multiple of the four
+/// whose sums finish together.
+const RESAMPLE_BATCH: usize = 16;
 
-/// The tap window start, weight row and lerp fraction of a source coordinate.
+/// A source coordinate in units of phases, split into its integer part and
+/// the lerp fraction between the rows. Scaling by the power of two
+/// SINC_PHASES is exact, so the integer part holds the tap window start
+/// above the row index, and the fraction is exact too.
 #[inline(always)]
-fn split_coord(coord: f64) -> (usize, usize, f32) {
-    let coord_int = coord as usize;
-    // The phase is split in f64 so the lower row index stays below
-    // SINC_PHASES even when the fraction is within an f32 ulp of 1.
-    let phase_pos = (coord - coord_int as f64) * SINC_PHASES as f64;
-    let phase = phase_pos as usize;
-    let alpha = (phase_pos - phase as f64) as f32;
-    (coord_int - SINC_TAPS_BEFORE, phase, alpha)
+fn split_coord(coord: f64) -> (u64, f32) {
+    let phase_coord = coord * SINC_PHASES as f64;
+    let phase_int = phase_coord as u64;
+    (phase_int, (phase_coord - phase_int as f64) as f32)
 }
 
-/// The resampler's arithmetic on one window's worth of lanes, in portable
-/// SIMD.
+// The resampler's arithmetic on a window. Every output is
+// `sum_t window[t] * (weights[t] + step[t] * alpha)`, the lerp fused, summed
+// by halves: `p[t] + p[t + 8]`, then the same over 4, 2 and 1 lanes. The
+// first two halvings give the quarter sums `q`; the last two give
+// `(q[0] + q[2]) + (q[1] + q[3])`.
+
+/// The resampler's arithmetic in portable SIMD.
 #[cfg(nightly_portable_simd)]
 mod lanes {
-    use super::SINC_TAPS;
-    use std::simd::{Simd, StdFloat, Swizzle};
+    use super::{RESAMPLE_BATCH, SINC_TAPS};
+    use std::simd::{simd_swizzle, Simd, StdFloat};
 
-    pub(super) type Lanes = Simd<f32, SINC_TAPS>;
+    pub(super) type Quarters = Simd<f32, 4>;
 
-    /// `window[t] * lerp(w0[t], w1[t], alpha)` per tap.
+    /// A window's products, summed down to quarters.
     #[inline(always)]
-    pub(super) fn tap_products(
+    pub(super) fn quarter_sums(
         window: &[f32; SINC_TAPS],
-        w0: &[f32; SINC_TAPS],
-        w1: &[f32; SINC_TAPS],
+        weights: &[f32; SINC_TAPS],
+        step: &[f32; SINC_TAPS],
         alpha: f32,
-    ) -> Lanes {
+    ) -> Quarters {
+        type Lanes = Simd<f32, SINC_TAPS>;
         let x = Lanes::from_array(*window);
-        let a = Lanes::from_array(*w0);
-        let b = Lanes::from_array(*w1);
-        x * (b - a).mul_add(Lanes::splat(alpha), a)
-    }
-
-    /// Sum of the lanes, pairing halves: `p[t] + p[t + 8]`, then the same
-    /// over 4, 2 and 1 lanes.
-    #[inline(always)]
-    pub(super) fn sum(p: Lanes) -> f32 {
+        let a = Lanes::from_array(*weights);
+        let d = Lanes::from_array(*step);
+        let p = x * d.mul_add(Lanes::splat(alpha), a);
         let p = p.extract::<0, 8>() + p.extract::<8, 8>();
-        let p = p.extract::<0, 4>() + p.extract::<4, 4>();
-        let p = p.extract::<0, 2>() + p.extract::<2, 2>();
-        p[0] + p[1]
+        p.extract::<0, 4>() + p.extract::<4, 4>()
     }
 
-    /// Where lane `i` of a `fold::<H>` reads in the sources' lanes
-    /// concatenated, `b`'s after `a`'s: source `i / 8`, block `(i % 8) / H`,
-    /// lane `i % H` of the block's half at `offset`.
-    const fn fold_index<const H: usize>(offset: usize) -> [usize; SINC_TAPS] {
-        let mut index = [0; SINC_TAPS];
-        let mut i = 0;
-        while i < SINC_TAPS {
-            let (source, within) = (i / (SINC_TAPS / 2), i % (SINC_TAPS / 2));
-            index[i] = SINC_TAPS * source + 2 * H * (within / H) + offset + within % H;
-            i += 1;
-        }
-        index
-    }
-
-    // The two swizzles of a fold as `Swizzle` implementations, so that their
-    // index tables can depend on `H`.
-    struct Lower<const H: usize>;
-    impl<const H: usize> Swizzle<SINC_TAPS> for Lower<H> {
-        const INDEX: [usize; SINC_TAPS] = fold_index::<H>(0);
-    }
-    struct Upper<const H: usize>;
-    impl<const H: usize> Swizzle<SINC_TAPS> for Upper<H> {
-        const INDEX: [usize; SINC_TAPS] = fold_index::<H>(H);
-    }
-
-    /// Adds the two `H`-lane halves of every `2 * H`-lane block of `a` and of
-    /// `b`: `a`'s sums fill the low eight lanes, `b`'s the high.
+    /// One output from its quarter sums.
     #[inline(always)]
-    pub(super) fn fold<const H: usize>(a: Lanes, b: Lanes) -> Lanes {
-        Lower::<H>::concat_swizzle(a, b) + Upper::<H>::concat_swizzle(a, b)
+    pub(super) fn finish_sum(q: Quarters) -> f32 {
+        let q = q.extract::<0, 2>() + q.extract::<2, 2>();
+        q[0] + q[1]
+    }
+
+    /// A batch of outputs from the quarter sums of each, finished four at a
+    /// time, transposed together.
+    #[inline(always)]
+    pub(super) fn batch_sums(quarters: impl Fn(usize) -> Quarters) -> [f32; RESAMPLE_BATCH] {
+        let mut out = [0.0; RESAMPLE_BATCH];
+        for (group, out) in out.chunks_exact_mut(4).enumerate() {
+            let j = 4 * group;
+            let [a, b, c, d] = [quarters(j), quarters(j + 1), quarters(j + 2), quarters(j + 3)];
+            let ab = simd_swizzle!(a, b, [0, 1, 4, 5]) + simd_swizzle!(a, b, [2, 3, 6, 7]);
+            let cd = simd_swizzle!(c, d, [0, 1, 4, 5]) + simd_swizzle!(c, d, [2, 3, 6, 7]);
+            let sums = simd_swizzle!(ab, cd, [0, 2, 4, 6]) + simd_swizzle!(ab, cd, [1, 3, 5, 7]);
+            out.copy_from_slice(sums.as_array());
+        }
+        out
     }
 }
 
-/// The resampler's arithmetic on one window's worth of lanes, as arrays the
-/// compiler bundles itself.
+/// The resampler's arithmetic as quarter-wide arrays the compiler bundles
+/// itself.
 #[cfg(not(nightly_portable_simd))]
 mod lanes {
-    use super::SINC_TAPS;
+    use super::{RESAMPLE_BATCH, SINC_TAPS};
 
-    pub(super) type Lanes = [f32; SINC_TAPS];
+    pub(super) type Quarters = [f32; 4];
 
-    /// `window[t] * lerp(w0[t], w1[t], alpha)` per tap.
+    /// A window's products, summed down to quarters.
     #[inline(always)]
-    pub(super) fn tap_products(window: &Lanes, w0: &Lanes, w1: &Lanes, alpha: f32) -> Lanes {
-        let mut products = [0.0; SINC_TAPS];
+    pub(super) fn quarter_sums(
+        window: &[f32; SINC_TAPS],
+        weights: &[f32; SINC_TAPS],
+        step: &[f32; SINC_TAPS],
+        alpha: f32,
+    ) -> Quarters {
+        let mut p = [0.0; SINC_TAPS];
         for t in 0..SINC_TAPS {
-            products[t] = window[t] * (w1[t] - w0[t]).mul_add(alpha, w0[t]);
+            p[t] = window[t] * step[t].mul_add(alpha, weights[t]);
         }
-        products
-    }
-
-    /// Sum of the lanes, pairing halves: `p[t] + p[t + 8]`, then the same
-    /// over 4, 2 and 1 lanes.
-    #[inline(always)]
-    pub(super) fn sum(mut p: Lanes) -> f32 {
-        for t in 0..8 {
-            p[t] += p[t + 8];
-        }
+        let mut q = [0.0; 4];
         for t in 0..4 {
-            p[t] += p[t + 4];
+            q[t] = (p[t] + p[t + 8]) + (p[t + 4] + p[t + 12]);
         }
-        for t in 0..2 {
-            p[t] += p[t + 2];
-        }
-        p[0] + p[1]
+        q
     }
 
-    /// Adds the two `H`-lane halves of every `2 * H`-lane block of `a` and of
-    /// `b`: `a`'s sums fill the low eight lanes, `b`'s the high.
+    /// One output from its quarter sums.
     #[inline(always)]
-    pub(super) fn fold<const H: usize>(a: Lanes, b: Lanes) -> Lanes {
-        let mut sums = [0.0; SINC_TAPS];
-        for (lane, sum) in sums.iter_mut().enumerate() {
-            let (source, within) = if lane < SINC_TAPS / 2 {
-                (&a, lane)
-            } else {
-                (&b, lane - SINC_TAPS / 2)
-            };
-            let lower = 2 * H * (within / H) + within % H;
-            *sum = source[lower] + source[lower + H];
+    pub(super) fn finish_sum(q: Quarters) -> f32 {
+        (q[0] + q[2]) + (q[1] + q[3])
+    }
+
+    /// A batch of outputs from the quarter sums of each. All quarter sums
+    /// are gathered before any is finished: interleaving the two keeps the
+    /// compiler from bundling the products.
+    #[inline(always)]
+    pub(super) fn batch_sums(quarters: impl Fn(usize) -> Quarters) -> [f32; RESAMPLE_BATCH] {
+        let all: [Quarters; RESAMPLE_BATCH] = std::array::from_fn(quarters);
+        let mut out = [0.0; RESAMPLE_BATCH];
+        for (out, &group) in out.as_chunks_mut::<4>().0.iter_mut().zip(all.as_chunks::<4>().0) {
+            *out = finish_sums(group);
         }
-        sums
+        out
+    }
+
+    /// Four outputs from their quarter sums, transposed together.
+    #[inline(always)]
+    fn finish_sums([a, b, c, d]: [Quarters; 4]) -> [f32; 4] {
+        let ab = [a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]];
+        let cd = [c[0] + c[2], c[1] + c[3], d[0] + d[2], d[1] + d[3]];
+        [ab[0] + ab[1], ab[2] + ab[3], cd[0] + cd[1], cd[2] + cd[3]]
     }
 }
 
@@ -570,14 +568,11 @@ fn scale_field_linear(
             }
             let segment_end = eval_index + (line_window - position).min(run_end - eval_index);
             while segment_end - eval_index >= RESAMPLE_BATCH {
-                let mut coords = [0.0f64; RESAMPLE_BATCH];
-                let mut adjusts = [0.0f32; RESAMPLE_BATCH];
-                for (j, (coord, adjust)) in coords.iter_mut().zip(&mut adjusts).enumerate() {
-                    *coord = coord_at(eval_index + j);
-                    *adjust = next_adjust(&mut smoothed_adjust) as f32;
-                }
-                let mut samples = [0.0f32; RESAMPLE_BATCH];
-                lut.resample_batch(buf, &coords, &mut samples);
+                let coords: [f64; RESAMPLE_BATCH] =
+                    std::array::from_fn(|j| coord_at(eval_index + j));
+                let adjusts: [f32; RESAMPLE_BATCH] =
+                    std::array::from_fn(|_| next_adjust(&mut smoothed_adjust) as f32);
+                let samples = lut.resample_batch(buf, &coords);
                 dsout.extend(adjusts.iter().zip(&samples).map(|(&a, &v)| a * v));
                 eval_index += RESAMPLE_BATCH;
             }
@@ -809,8 +804,7 @@ fn scale_field_k<const K: usize>(
                     for (j, (coord, adjust)) in coords.iter_mut().zip(&mut adjusts).enumerate() {
                         (*coord, *adjust) = coord_adjust(eval_index + j, &mut smoothed_adjust);
                     }
-                    let mut samples = [0.0f32; RESAMPLE_BATCH];
-                    lut.resample_batch(buf, &coords, &mut samples);
+                    let samples = lut.resample_batch(buf, &coords);
                     dsout.extend(adjusts.iter().zip(&samples).map(|(&a, &v)| a * v));
                     eval_index += RESAMPLE_BATCH;
                 }
