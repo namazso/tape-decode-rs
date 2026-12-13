@@ -11,3 +11,8 @@ rustflags = [
     "-C", "target-feature=+crt-static",
     "-C", "link-args=/BREPRO /FILEALIGN:0x1000 /OPT:REF /OPT:ICF=10 /DEPENDENTLOADFLAG:0x4000",
 ]
+
+# x86-64-v3 is the baseline target: without FMA every `mul_add` is a libm
+# call and the SIMD kernels scalarize.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]
