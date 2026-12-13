@@ -918,9 +918,7 @@ impl WriteableField {
     }
 
     /// Number the field for its position in the output and derive the
-    /// metadata that follows from it: the decoder numbers each field as it
-    /// emits it, and the multithreaded stitch renumbers a worker's fields
-    /// onto the global sequence.
+    /// metadata that follows from it, as the field is emitted in order.
     pub fn set_sequence_position(&mut self, seq_no: usize) {
         self.info.seq_no = seq_no;
         self.info.field_phase_id = self

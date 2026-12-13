@@ -12,10 +12,11 @@
 //! (ME-SECAM, see [`DecoderSpec::chroma_phase_continuous`]) the pool renders
 //! all but the chroma upconversion, the fields' carrier steps are chained in
 //! order under the pool's lock ([`ConversionLoState::advance`]), and the
-//! pool then finishes each field's chroma with its carrier. The input is read once, forward, through the shared [`Tape`],
-//! from which the blocks are taken without a copy where they lie within one
-//! chunk of it.
+//! pool then finishes each field's chroma with its carrier. The input is
+//! read once, forward, through the shared [`Tape`], from which the blocks are
+//! taken without a copy where they lie within one chunk of it.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -30,8 +31,8 @@ use tape_decode::{
     WriteableField,
 };
 
-use crate::decode::{first_needed_offset, panic_error, Tape};
 use crate::reader::DecodeReader;
+use crate::tape::Tape;
 use crate::writer::DecodeWriter;
 
 /// Fields demodulated ahead of the decoder.
@@ -287,8 +288,9 @@ impl Jobs {
 
 /// Decode `reader` through the pipeline with `threads` threads each for
 /// demodulation and for measuring and rendering; the output is
-/// [`crate::decode::decode_all`]'s.
-pub fn decode_all_pipeline(
+/// [`crate::decode::decode_all`]'s. `start_offset` is the absolute sample
+/// where decoding begins (`--offset`, 0 by default).
+pub fn decode_all_mt(
     reader: DecodeReader,
     writer: &mut DecodeWriter,
     spec: Arc<DecoderSpec>,
@@ -300,11 +302,8 @@ pub fn decode_all_pipeline(
     let stop = Arc::new(AtomicBool::new(false));
     let input = Arc::new(TapeInput {
         tape: Arc::clone(&tape),
-        progress: Arc::new(AtomicU64::new(start_needed)),
         stop: Arc::clone(&stop),
     });
-    tape.add_reader(&input.progress);
-    tape.set_reserve(None);
     let blocks = DemodBlocks::shared(Arc::clone(&spec), DEMOD_AHEAD_FIELDS, input);
     let jobs = Arc::new(Jobs::new(&spec, threads));
     let position = Arc::new(OrderPosition(AtomicU64::new(0)));
@@ -389,8 +388,6 @@ pub fn decode_all_pipeline(
 /// it still needs, and the threads working ahead of it take what is left.
 struct TapeInput {
     tape: Arc<Tape>,
-    /// The first sample the decoder still needs.
-    progress: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -400,8 +397,26 @@ impl BlockInput for TapeInput {
     }
 
     fn release(&self, start: u64) {
-        self.progress.fetch_max(start, Ordering::Relaxed);
+        self.tape.release(start);
     }
+}
+
+/// The first absolute sample a decoder started at `start_offset` will read:
+/// a decode call with an empty window does no work, but reports exactly the
+/// offset a serial decode would skip its input to.
+fn first_needed_offset(spec: &Arc<DecoderSpec>, start_offset: u64) -> u64 {
+    let mut probe = Decoder::new(Arc::clone(spec), start_offset);
+    probe.decode(&[], 0, false).0
+}
+
+/// The error for a thread's panic payload, carrying its message.
+fn panic_error(payload: Box<dyn Any + Send>) -> anyhow::Error {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    anyhow!("decoder thread panicked: {message}")
 }
 
 /// A pool thread: measure and render fields until the decode is done.

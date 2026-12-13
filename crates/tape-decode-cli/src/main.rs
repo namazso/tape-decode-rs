@@ -8,6 +8,7 @@ mod pipeline;
 mod profiles;
 mod readahead;
 mod reader;
+mod tape;
 mod writer;
 
 // The decode allocates and frees field- and block-sized buffers at a high

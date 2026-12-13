@@ -52,7 +52,7 @@ tape-decode decode \
   capture.flac
 ```
 
-**Decode a 16 MHZ NTSC VHS tape from `capture.u8`, with 16 threads and 60 field per-thread offset**
+**Decode a 16 MHZ NTSC VHS tape from `capture.u8`, multithreaded**
 
 ```bash
 tape-decode decode \
@@ -61,8 +61,7 @@ tape-decode decode \
   --metadata-out decoded.tbc.json \
   --profile NTSC_VHS \
   --frequency 16 \
-  --mt-threads 16 \
-  --mt-distance-size 60 \
+  --mt-threads 8 \
   capture.u8
 ```
 
@@ -74,8 +73,7 @@ cat /dev/cxadc0 \
     --luma-out - \
     --profile PAL_VHS \
     --frequency 40 \
-    --mt-threads 16 \
-    --mt-distance-size 60 \
+    --mt-threads 8 \
     - \
   | ffmpeg \
     -f rawvideo \

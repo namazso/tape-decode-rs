@@ -1,5 +1,4 @@
-//! Per-field similarity metric shared by the multithreaded stitching logic and
-//! the `compare` subcommand.
+//! Per-field similarity metric of the `compare` subcommand.
 
 const U16_MODULUS: i32 = 65536;
 
