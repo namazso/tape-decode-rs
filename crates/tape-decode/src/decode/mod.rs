@@ -741,6 +741,8 @@ struct FieldData {
 #[derive(Clone)]
 struct PrevFieldState {
     burst_start_line: i64,
+    output_start_sample: f64,
+    is_first_field: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1282,6 +1284,8 @@ impl Decoder {
                     .filter(|field_obj| field_obj.valid)
                     .map(|field_obj| PrevFieldState {
                         burst_start_line: field_obj.burst_start_line(),
+                        output_start_sample: field_obj.output_start_sample(),
+                        is_first_field: field_obj.is_first_field,
                     });
                 let pending_frac = self.fdoffset_frac + decoded_offset.unwrap_or(0.0);
                 let scheduled_readloc_value = (self.fdoffset as i64 - BLOCKCUT as i64

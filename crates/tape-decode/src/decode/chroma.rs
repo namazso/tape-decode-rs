@@ -290,6 +290,121 @@ fn upconvert_chroma(
     uphet
 }
 
+/// Measure the sign of the 2H picture-chroma correlation in a candidate
+/// before the comb. At the PAL output grid, the useful signal should be
+/// inverted two rows apart; the wrong VHS head rotation reverses this sign.
+fn pal_picture_coherence(
+    chroma: &[f32],
+    width: usize,
+    (active_start, active_end): (usize, usize),
+    (burst_start, burst_end): (usize, usize),
+) -> Option<f64> {
+    const EDGE: usize = 20;
+    const MIN_PAIRS: usize = 64;
+    let rows = chroma.len().checked_div(width)?;
+    if rows <= 2 * EDGE + 2 || active_start >= active_end || active_end > width
+        || burst_start >= burst_end || burst_end > width || (burst_end - burst_start) % 4 != 0
+    {
+        return None;
+    }
+    let interior = EDGE..rows - EDGE;
+    let mut burst_powers = Vec::new();
+    for row in interior.clone() {
+        let line = &chroma[row * width + burst_start..row * width + burst_end];
+        let (mut i, mut q, mut e) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for c in line.chunks_exact(4) {
+            let (a, b, c, d) = (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]), f64::from(c[3]));
+            i += a - c;
+            q += b - d;
+            e += a * a + b * b + c * c + d * d;
+        }
+        let n = line.len() as f64;
+        if e.is_finite() && e > 0.0 && 2.0 * (i * i + q * q) >= 0.5 * n * e {
+            burst_powers.push(e / n);
+        }
+    }
+    if burst_powers.len() < MIN_PAIRS {
+        return None;
+    }
+    // Require picture chroma of appreciable energy relative to a coherent
+    // burst; a monochrome field or noise alone must not trigger a reversal.
+    let floor = median_from_values(&mut burst_powers) * 0.01;
+    let mut sections: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
+    let last = interior.end - 2;
+    for row in interior.start..last {
+        let a = &chroma[row * width + active_start..row * width + active_end];
+        let b = &chroma[(row + 2) * width + active_start..(row + 2) * width + active_end];
+        let (mut aa, mut bb, mut ab) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            aa += x * x;
+            bb += y * y;
+            ab += x * y;
+        }
+        let minimum = floor * a.len() as f64;
+        if aa.is_finite() && bb.is_finite() && aa > minimum && bb > minimum {
+            let score = -ab / (aa * bb).sqrt();
+            if score.is_finite() {
+                let section = (row - interior.start) * 3 / (last - interior.start);
+                sections[section].push(score);
+            }
+        }
+    }
+    let mut all: Vec<f64> = sections.iter().flatten().copied().collect();
+    if all.len() < MIN_PAIRS || sections.iter().any(|s| s.len() < 16) {
+        return None;
+    }
+    let median = median_from_values(&mut all);
+    // All three vertical regions must agree, and at least three quarters
+    // of the informative pairs must have the same sign. Do not vote on
+    // a splice, a vertically alternating picture, or an ambiguous field.
+    let agreeing = all.iter().filter(|&&v| v * median > 0.0).count();
+    if agreeing * 4 < all.len() * 3 {
+        return None;
+    }
+    if sections.iter_mut().any(|s| median_from_values(s) * median.signum() < 0.1) {
+        return None;
+    }
+    Some(median)
+}
+
+/// Validate only a proposed reversal of an already continuous head sequence.
+/// The established burst detector remains authoritative in ambiguous cases.
+pub(super) fn pal_picture_prefers_prediction(
+    spec: &DecoderSpec,
+    field: &DecodedField,
+    chroma: &[f32],
+    heterodyne: &[Vec<f32>],
+    predicted: &[PhaseSequenceEntry],
+    proposed: &[PhaseSequenceEntry],
+) -> bool {
+    let Some(filter) = &spec.chroma_fft_filter else {
+        return false;
+    };
+    let active = (
+        usectooutpx(spec, spec.sys_active_video_us[0]).ceil() as usize,
+        (usectooutpx(spec, spec.sys_active_video_us[1]).floor() as usize).min(field.outlinelen),
+    );
+    let score = |sequence: &[PhaseSequenceEntry]| {
+        let mixed = upconvert_chroma(chroma, field, sequence, heterodyne);
+        let mut filtered = filter.apply(&mixed);
+        if let Some(sos) = spec.chroma_filter_deemphasis.as_ref() {
+            filtered = sosfilt_f32(sos, &filtered);
+        }
+        pal_picture_coherence(&filtered, field.outlinelen, active, spec.burst_area)
+    };
+    // Only calculate the predicted candidate when the proposed rotation
+    // demonstrably threatens the 2H comb's useful picture signal.
+    let proposed_score = score(proposed);
+    if !proposed_score.is_some_and(|s| s < -0.3) {
+        return false;
+    }
+    let predicted_score = score(predicted);
+    let keep = predicted_score.is_some_and(|s| s > 0.3);
+    tracing::debug!(?proposed_score, ?predicted_score, keep, "PAL head prediction validation");
+    keep
+}
+
 /// Upconvert each line with its heterodyne rotated so that the line's burst
 /// lands on `target_phase` (degrees), instead of one rotation for the field.
 fn upconvert_chroma_phase_comp(
@@ -728,5 +843,49 @@ mod pal_output_gain_tests {
         assert!(pal_output_burst_gains(&vec![0.0; ROWS * WIDTH], WIDTH, AREA, &[8.0; ROWS], 0, 5.0).is_none());
         assert!(pal_output_burst_gains(&vec![8.0; ROWS * WIDTH], WIDTH, AREA, &[8.0; ROWS], 0, 5.0).is_none());
         assert!(pal_output_burst_gains(&data, WIDTH, AREA, &[0.0; ROWS], 0, 5.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod pal_picture_validation_tests {
+    use super::pal_picture_coherence;
+
+    const WIDTH: usize = 128;
+    const ROWS: usize = 140;
+    const ACTIVE: (usize, usize) = (56, 120);
+    const BURST: (usize, usize) = (8, 48);
+
+    fn picture(invert_2h: bool) -> Vec<f32> {
+        let mut data = vec![0.0; WIDTH * ROWS];
+        for (row, line) in data.chunks_exact_mut(WIDTH).enumerate() {
+            let sign = if invert_2h && row % 4 >= 2 { -1.0 } else { 1.0 };
+            for x in BURST.0..BURST.1 {
+                line[x] = [8.0, 0.0, -8.0, 0.0][x % 4];
+            }
+            for x in ACTIVE.0..ACTIVE.1 {
+                line[x] = sign * [4.0, 0.0, -4.0, 0.0][x % 4];
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn distinguishes_comb_preserving_and_cancelling_rotations() {
+        assert!(pal_picture_coherence(&picture(true), WIDTH, ACTIVE, BURST).unwrap() > 0.99);
+        assert!(pal_picture_coherence(&picture(false), WIDTH, ACTIVE, BURST).unwrap() < -0.99);
+    }
+
+    #[test]
+    fn abstains_on_missing_burst_or_picture_and_on_conflicting_regions() {
+        assert!(pal_picture_coherence(&vec![0.0; WIDTH * ROWS], WIDTH, ACTIVE, BURST).is_none());
+        let mut blank = picture(true);
+        for line in blank.chunks_exact_mut(WIDTH) {
+            line[ACTIVE.0..ACTIVE.1].fill(0.0);
+        }
+        assert!(pal_picture_coherence(&blank, WIDTH, ACTIVE, BURST).is_none());
+        let mut mixed = picture(true);
+        let other = picture(false);
+        mixed[90 * WIDTH..].copy_from_slice(&other[90 * WIDTH..]);
+        assert!(pal_picture_coherence(&mixed, WIDTH, ACTIVE, BURST).is_none());
     }
 }
