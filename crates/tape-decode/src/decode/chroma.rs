@@ -32,6 +32,78 @@ fn encode_chroma(chroma: &[f32]) -> Vec<u16> {
         .collect()
 }
 
+/// PAL burst calibration uses the RMS of the actual filtered output, rather
+/// than the peak amplitude of the earlier, differently filtered burst lock.
+fn pal_output_burst_gains(
+    chroma: &[f32],
+    width: usize,
+    (start, end): (usize, usize),
+    input_peaks: &[f32],
+    first_valid_row: usize,
+    reference: f32,
+) -> Option<Vec<f32>> {
+    const EDGE_LINES: usize = 16;
+    const MIN_LINES: usize = 24;
+    const MIN_COHERENT_FRACTION: f64 = 0.5;
+    const MAX_CORRECTION: f32 = 4.0;
+
+    let rows = chroma.len().checked_div(width)?;
+    if rows != input_peaks.len() || rows <= 2 * EDGE_LINES
+        || start >= end || end > width || (end - start) % 4 != 0
+    {
+        return None;
+    }
+    let first = first_valid_row.max(EDGE_LINES);
+    let last = rows - EDGE_LINES;
+    if last.saturating_sub(first) < MIN_LINES {
+        return None;
+    }
+    let mut peaks: Vec<f32> = input_peaks[first..last].iter().copied()
+        .filter(|&v| v.is_finite() && v > 0.0).collect();
+    let min_count = MIN_LINES.max((last - first) / 4);
+    if peaks.len() < min_count {
+        return None;
+    }
+    let peak = median_from_values(&mut peaks);
+    let min_rms = peak / MAX_CORRECTION;
+    let max_gain = reference / min_rms;
+    if !max_gain.is_finite() || max_gain <= 0.0 {
+        return None;
+    }
+
+    let mut gains = vec![None; rows];
+    let mut valid = Vec::new();
+    for row in first..last {
+        let line = &chroma[row * width + start..row * width + end];
+        // Whole four-sample cycles at 4fsc; the quadrature projection rejects
+        // DC and rejects noise-dominated windows without depending on hue.
+        let (mut i, mut q, mut energy) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for c in line.chunks_exact(4) {
+            let (a, b, c, d) = (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]), f64::from(c[3]));
+            i += a - c;
+            q += b - d;
+            energy += a * a + b * b + c * c + d * d;
+        }
+        let n = line.len() as f64;
+        let rms = (energy / n).sqrt() as f32;
+        let coherent = 2.0 * (i * i + q * q) / (n * energy);
+        if rms.is_finite() && rms >= min_rms && rms > 0.0
+            && coherent.is_finite() && coherent >= MIN_COHERENT_FRACTION
+        {
+            let gain = (reference / rms).min(max_gain);
+            gains[row] = Some(gain);
+            valid.push(gain);
+        }
+    }
+    if valid.len() < min_count {
+        return None;
+    }
+    let median = median_from_values(&mut valid);
+    // Dropouts and vertical blanking inherit a reliable field gain instead
+    // of estimating an arbitrarily large gain from a missing burst.
+    Some(gains.into_iter().map(|g| g.unwrap_or(median)).collect())
+}
+
 /// Burst-normalizes the chroma in place and measures its noise floor.
 /// Each line's gain is `burst_abs_ref` over its fitted burst amplitude,
 /// capped at the field's median plus two MADs (so a line that lost its burst
@@ -47,6 +119,7 @@ fn chroma_automatic_gain(
     phase_sequence: &[PhaseSequenceEntry],
     burst_start_line: i64,
     sync_tip_len: usize,
+    pal_burst_area: Option<(usize, usize)>,
 ) -> f32 {
     const SMOOTHING_HALF_WINDOW: usize = 4;
     const CAP_MADS: f32 = 2.0;
@@ -55,13 +128,23 @@ fn chroma_automatic_gain(
     const EDGE: usize = 4;
 
     let has_color = |entry: &PhaseSequenceEntry| entry.line_number as i64 >= burst_start_line;
-    let raw_gains: Vec<f32> = phase_sequence
+    let mut raw_gains: Vec<f32> = phase_sequence
         .iter()
         .map(|entry| {
             let amplitude = entry.burst.amplitude;
             burst_abs_ref / if amplitude != 0.0 { amplitude } else { 1e-8 }
         })
         .collect();
+
+    if let Some(area) = pal_burst_area {
+        let peaks: Vec<f32> = phase_sequence.iter().map(|entry| entry.burst.amplitude).collect();
+        let first = (burst_start_line.max(0) as usize).saturating_sub(field.output_lines().start);
+        if let Some(gains) = pal_output_burst_gains(
+            chroma, field.outlinelen, area, &peaks, first, burst_abs_ref,
+        ) {
+            raw_gains = gains;
+        }
+    }
 
     let mut valid_gains: Vec<f32> = phase_sequence
         .iter()
@@ -205,6 +288,121 @@ fn upconvert_chroma(
     }
 
     uphet
+}
+
+/// Measure the sign of the 2H picture-chroma correlation in a candidate
+/// before the comb. At the PAL output grid, the useful signal should be
+/// inverted two rows apart; the wrong VHS head rotation reverses this sign.
+fn pal_picture_coherence(
+    chroma: &[f32],
+    width: usize,
+    (active_start, active_end): (usize, usize),
+    (burst_start, burst_end): (usize, usize),
+) -> Option<f64> {
+    const EDGE: usize = 20;
+    const MIN_PAIRS: usize = 64;
+    let rows = chroma.len().checked_div(width)?;
+    if rows <= 2 * EDGE + 2 || active_start >= active_end || active_end > width
+        || burst_start >= burst_end || burst_end > width || (burst_end - burst_start) % 4 != 0
+    {
+        return None;
+    }
+    let interior = EDGE..rows - EDGE;
+    let mut burst_powers = Vec::new();
+    for row in interior.clone() {
+        let line = &chroma[row * width + burst_start..row * width + burst_end];
+        let (mut i, mut q, mut e) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for c in line.chunks_exact(4) {
+            let (a, b, c, d) = (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]), f64::from(c[3]));
+            i += a - c;
+            q += b - d;
+            e += a * a + b * b + c * c + d * d;
+        }
+        let n = line.len() as f64;
+        if e.is_finite() && e > 0.0 && 2.0 * (i * i + q * q) >= 0.5 * n * e {
+            burst_powers.push(e / n);
+        }
+    }
+    if burst_powers.len() < MIN_PAIRS {
+        return None;
+    }
+    // Require picture chroma of appreciable energy relative to a coherent
+    // burst; a monochrome field or noise alone must not trigger a reversal.
+    let floor = median_from_values(&mut burst_powers) * 0.01;
+    let mut sections: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::new());
+    let last = interior.end - 2;
+    for row in interior.start..last {
+        let a = &chroma[row * width + active_start..row * width + active_end];
+        let b = &chroma[(row + 2) * width + active_start..(row + 2) * width + active_end];
+        let (mut aa, mut bb, mut ab) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            aa += x * x;
+            bb += y * y;
+            ab += x * y;
+        }
+        let minimum = floor * a.len() as f64;
+        if aa.is_finite() && bb.is_finite() && aa > minimum && bb > minimum {
+            let score = -ab / (aa * bb).sqrt();
+            if score.is_finite() {
+                let section = (row - interior.start) * 3 / (last - interior.start);
+                sections[section].push(score);
+            }
+        }
+    }
+    let mut all: Vec<f64> = sections.iter().flatten().copied().collect();
+    if all.len() < MIN_PAIRS || sections.iter().any(|s| s.len() < 16) {
+        return None;
+    }
+    let median = median_from_values(&mut all);
+    // All three vertical regions must agree, and at least three quarters
+    // of the informative pairs must have the same sign. Do not vote on
+    // a splice, a vertically alternating picture, or an ambiguous field.
+    let agreeing = all.iter().filter(|&&v| v * median > 0.0).count();
+    if agreeing * 4 < all.len() * 3 {
+        return None;
+    }
+    if sections.iter_mut().any(|s| median_from_values(s) * median.signum() < 0.1) {
+        return None;
+    }
+    Some(median)
+}
+
+/// Validate only a proposed reversal of an already continuous head sequence.
+/// The established burst detector remains authoritative in ambiguous cases.
+pub(super) fn pal_picture_prefers_prediction(
+    spec: &DecoderSpec,
+    field: &DecodedField,
+    chroma: &[f32],
+    heterodyne: &[Vec<f32>],
+    predicted: &[PhaseSequenceEntry],
+    proposed: &[PhaseSequenceEntry],
+) -> bool {
+    let Some(filter) = &spec.chroma_fft_filter else {
+        return false;
+    };
+    let active = (
+        usectooutpx(spec, spec.sys_active_video_us[0]).ceil() as usize,
+        (usectooutpx(spec, spec.sys_active_video_us[1]).floor() as usize).min(field.outlinelen),
+    );
+    let score = |sequence: &[PhaseSequenceEntry]| {
+        let mixed = upconvert_chroma(chroma, field, sequence, heterodyne);
+        let mut filtered = filter.apply(&mixed);
+        if let Some(sos) = spec.chroma_filter_deemphasis.as_ref() {
+            filtered = sosfilt_f32(sos, &filtered);
+        }
+        pal_picture_coherence(&filtered, field.outlinelen, active, spec.burst_area)
+    };
+    // Only calculate the predicted candidate when the proposed rotation
+    // demonstrably threatens the 2H comb's useful picture signal.
+    let proposed_score = score(proposed);
+    if !proposed_score.is_some_and(|s| s < -0.3) {
+        return false;
+    }
+    let predicted_score = score(predicted);
+    let keep = predicted_score.is_some_and(|s| s > 0.3);
+    tracing::debug!(?proposed_score, ?predicted_score, keep, "PAL head prediction validation");
+    keep
 }
 
 /// Upconvert each line with its heterodyne rotated so that the line's burst
@@ -468,6 +666,10 @@ fn process_chroma_internal(
         .sys_burst_abs_ref
         .expect("chroma output without burst_abs_ref");
     let sync_tip_len = usectooutpx(spec, spec.sys_hsync_pulse_us).floor() as usize;
+    // Limit this calibration change to PAL formats using the VHS-style
+    // head rotation. NTSC and the SECAM paths retain their existing gain.
+    let pal_burst_area = (spec.color_system == ColorSystem::Pal
+        && spec.decoder_chroma_rotation == Some([0, -1])).then_some(spec.burst_area);
     let noise_floor = chroma_automatic_gain(
         &mut uphet,
         burst_abs_ref,
@@ -475,6 +677,7 @@ fn process_chroma_internal(
         phase_sequence,
         burst_start_line,
         sync_tip_len,
+        pal_burst_area,
     );
 
     tracing::debug!(noise_floor, "chroma noise floor");
@@ -600,4 +803,89 @@ fn secam_under_carrier_offset(
         return None;
     }
     Some(f64::from((low_carrier + high_carrier) / 2.0 - pair_center))
+}
+
+#[cfg(test)]
+mod pal_output_gain_tests {
+    use super::pal_output_burst_gains;
+
+    const WIDTH: usize = 64;
+    const ROWS: usize = 100;
+    const AREA: (usize, usize) = (8, 48);
+
+    fn signal(amplitude: f32) -> Vec<f32> {
+        (0..ROWS * WIDTH).map(|i| match i % 4 {
+            0 => amplitude, 2 => -amplitude, _ => 0.0,
+        }).collect()
+    }
+
+    #[test]
+    fn normalizes_filtered_burst_rms_and_not_the_prelock_peak() {
+        for amp in [2.0_f32, 4.0, 8.0] {
+            let data = signal(amp);
+            let gain = pal_output_burst_gains(&data, WIDTH, AREA, &[8.0; ROWS], 0, 5.0);
+            if amp == 2.0 {
+                // Compensation would exceed the conservative fourfold bound.
+                assert!(gain.is_none());
+            } else {
+                let g = gain.unwrap();
+                assert!((g[50] * amp / 2.0_f32.sqrt() - 5.0).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_bursts_inherit_field_gain_and_empty_fields_fall_back() {
+        let mut data = signal(8.0);
+        data[50 * WIDTH..51 * WIDTH].fill(0.0);
+        let gains = pal_output_burst_gains(&data, WIDTH, AREA, &[8.0; ROWS], 0, 5.0).unwrap();
+        assert_eq!(gains[50], gains[51]);
+        assert!(pal_output_burst_gains(&vec![0.0; ROWS * WIDTH], WIDTH, AREA, &[8.0; ROWS], 0, 5.0).is_none());
+        assert!(pal_output_burst_gains(&vec![8.0; ROWS * WIDTH], WIDTH, AREA, &[8.0; ROWS], 0, 5.0).is_none());
+        assert!(pal_output_burst_gains(&data, WIDTH, AREA, &[0.0; ROWS], 0, 5.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod pal_picture_validation_tests {
+    use super::pal_picture_coherence;
+
+    const WIDTH: usize = 128;
+    const ROWS: usize = 140;
+    const ACTIVE: (usize, usize) = (56, 120);
+    const BURST: (usize, usize) = (8, 48);
+
+    fn picture(invert_2h: bool) -> Vec<f32> {
+        let mut data = vec![0.0; WIDTH * ROWS];
+        for (row, line) in data.chunks_exact_mut(WIDTH).enumerate() {
+            let sign = if invert_2h && row % 4 >= 2 { -1.0 } else { 1.0 };
+            for x in BURST.0..BURST.1 {
+                line[x] = [8.0, 0.0, -8.0, 0.0][x % 4];
+            }
+            for x in ACTIVE.0..ACTIVE.1 {
+                line[x] = sign * [4.0, 0.0, -4.0, 0.0][x % 4];
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn distinguishes_comb_preserving_and_cancelling_rotations() {
+        assert!(pal_picture_coherence(&picture(true), WIDTH, ACTIVE, BURST).unwrap() > 0.99);
+        assert!(pal_picture_coherence(&picture(false), WIDTH, ACTIVE, BURST).unwrap() < -0.99);
+    }
+
+    #[test]
+    fn abstains_on_missing_burst_or_picture_and_on_conflicting_regions() {
+        assert!(pal_picture_coherence(&vec![0.0; WIDTH * ROWS], WIDTH, ACTIVE, BURST).is_none());
+        let mut blank = picture(true);
+        for line in blank.chunks_exact_mut(WIDTH) {
+            line[ACTIVE.0..ACTIVE.1].fill(0.0);
+        }
+        assert!(pal_picture_coherence(&blank, WIDTH, ACTIVE, BURST).is_none());
+        let mut mixed = picture(true);
+        let other = picture(false);
+        mixed[90 * WIDTH..].copy_from_slice(&other[90 * WIDTH..]);
+        assert!(pal_picture_coherence(&mixed, WIDTH, ACTIVE, BURST).is_none());
+    }
 }

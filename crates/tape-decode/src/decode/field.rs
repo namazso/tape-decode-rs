@@ -436,6 +436,7 @@ fn get_phase_rotation_sequence(
     start_index: i64,
     burst_area: (usize, usize),
     prev_burst_start_line: i64,
+    validate_pal_prediction: bool,
 ) -> (i64, BurstLock) {
     const TRACK_CHANGE_THRESHOLD: f32 = 90.0;
     const BURST_CHECK_SKIP_LINES: isize = 16;
@@ -485,7 +486,7 @@ fn get_phase_rotation_sequence(
     };
 
     if flip_track_phase {
-        (next_index, phase_sequence) = get_phase_sequence(
+        let (proposed_index, proposed_sequence) = get_phase_sequence(
             spec,
             field,
             chroma,
@@ -494,6 +495,12 @@ fn get_phase_rotation_sequence(
             burst_area,
             TRACK_CHANGE_THRESHOLD,
         );
+        if !validate_pal_prediction || !chroma::pal_picture_prefers_prediction(
+            spec, field, chroma, chroma_heterodyne, &phase_sequence, &proposed_sequence,
+        ) {
+            next_index = proposed_index;
+            phase_sequence = proposed_sequence;
+        }
     }
 
     // The color killer state, from the lines clear of the vertical interval.
@@ -732,15 +739,51 @@ fn apply_burst_lock(
             Some(burst_start + burst_end),
         )
     };
-    let (next_track_phase, burst_lock) = get_phase_rotation_sequence(
+    let starting_track = inter_field_state.track_phase;
+    let (mut next_track_phase, mut burst_lock) = get_phase_rotation_sequence(
         spec,
         field,
         &chroma,
         field.heterodyne(spec),
-        inter_field_state.track_phase,
+        starting_track,
         (burst_start, burst_end),
         prev_burst_start_line,
+        false,
     );
+    // With fixed PAL VHS head rotations, a continuous alternating field
+    // sequence predicts the other head. The burst-only detector occasionally
+    // reverses that prediction and causes the 2H comb to cancel picture color.
+    // Validate only such reversals, not normal fields or fresh acquisition.
+    let continuous = field.prevfield.as_ref().is_some_and(|prev| {
+        let distance = (field.output_start_sample() - prev.output_start_sample)
+            / spec.bytes_per_field() as f64;
+        prev.burst_start_line != -1
+            && field.is_first_field.is_some()
+            && prev.is_first_field.is_some()
+            && field.is_first_field != prev.is_first_field
+            && (0.9..=1.1).contains(&distance)
+    });
+    if continuous
+        && spec.color_system == ColorSystem::Pal
+        && spec.decoder_chroma_rotation == Some([0, -1])
+        && spec.track_phase.is_none()
+        && !spec.rf_detect_chroma_track_phase
+        && !spec.rf_disable_comb
+        && burst_lock.burst_start_line != -1
+        && next_track_phase == starting_track
+    {
+        // The usual lock only resamples line prefixes. Obtain the actual
+        // active chroma only for a proposed reversal on a continuous tape.
+        let full = if spec.chroma_afc_enabled() {
+            chroma
+        } else {
+            downscale_raw_vec(field, &spec.sinc_lut, true, 0.0, None)
+        };
+        (next_track_phase, burst_lock) = get_phase_rotation_sequence(
+            spec, field, &full, field.heterodyne(spec), starting_track,
+            (burst_start, burst_end), prev_burst_start_line, true,
+        );
+    }
     inter_field_state.track_phase = next_track_phase;
     field.burst_lock = Some(burst_lock);
 }
