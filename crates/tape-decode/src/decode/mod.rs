@@ -849,6 +849,7 @@ struct DecodeFieldResult {
 }
 #[derive(Clone)]
 pub struct WriteableField {
+    progressive: bool,
     pub info: FieldInfoEntry,
     picture: Arc<WriteablePicture>,
     /// The signal-derived field phase ID, or `None` when `info.field_phase_id`
@@ -893,8 +894,10 @@ impl WriteableField {
         chroma: Option<Vec<u16>>,
         field: &DecodedField,
         color_framed: bool,
+        progressive: bool,
     ) -> Self {
         Self {
+            progressive,
             info,
             picture: Arc::new(WriteablePicture { luma, chroma }),
             field_phase_id_raw: field.field_phase_id,
@@ -908,9 +911,21 @@ impl WriteableField {
     /// onto the global sequence.
     pub fn set_sequence_position(&mut self, seq_no: usize) {
         self.info.seq_no = seq_no;
+        if self.progressive {
+            self.info.is_first_field = seq_no % 2 == 1;
+        }
         self.info.field_phase_id = self
             .field_phase_id_raw
             .unwrap_or_else(|| sequence_field_phase_id(self.info.is_first_field, seq_no));
+    }
+
+    /// Progressive workers can start on either copy, so compare input parity.
+    pub fn stitch_parity(&self) -> bool {
+        if self.progressive {
+            self.info.detected_first_field
+        } else {
+            self.info.is_first_field
+        }
     }
 
     #[inline]
@@ -1457,7 +1472,8 @@ impl Decoder {
             let detected_first_field = field_obj.is_first_field.unwrap_or(false);
             let file_loc = field_obj.output_start_sample().round() as u64;
             // The output starts on a first field.
-            if self.output.len != 0 || detected_first_field {
+            let progressive = self.spec.field_order_action == FieldOrderAction::Progressive;
+            if progressive || self.output.len != 0 || detected_first_field {
                 // How many fields an invalid stretch lost is unknown, so the
                 // inversion established before it no longer holds.
                 if field_obj.prevfield.is_none() {
@@ -1500,7 +1516,7 @@ impl Decoder {
 
                 // Interlaced video requires alternating fields. Handle cases where
                 // fields repeat (recording breaks, progressive content, etc.).
-                if self.output.last_written == Some(is_first_field) {
+                if !progressive && self.output.last_written == Some(is_first_field) {
                     let [previous, before_previous] = self.output.decoded;
                     let previous = previous.expect("a written field was decoded");
                     // The spacing of this and the previous decoded field's
@@ -1531,7 +1547,7 @@ impl Decoder {
                                     self.duplicate_prev_field = !self.duplicate_prev_field;
                                 }
                             }
-                            FieldOrderAction::None => {}
+                            FieldOrderAction::None | FieldOrderAction::Progressive => {}
                         }
                         // Every same-order outcome marks a skipped-field fault and
                         // zeroes confidence; the branches differ only in the remedy.
@@ -1578,10 +1594,13 @@ impl Decoder {
                         picture_chroma.take(),
                         &field_obj,
                         color_framed,
+                        progressive,
                     );
                     // Kept by written order: the duplicate written before a
                     // repeated field is the latest field of the other order.
-                    self.lastvalidfield[usize::from(is_first_field)] = Some(dataset.clone());
+                    if !progressive {
+                        self.lastvalidfield[usize::from(is_first_field)] = Some(dataset.clone());
+                    }
                     if let Some(mut other) = duplicate {
                         other.info.is_duplicate_field = true;
                         self.emit(&mut output, other);

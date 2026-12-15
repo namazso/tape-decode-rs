@@ -32,6 +32,8 @@ enum CliFieldOrderAction {
     Duplicate,
     Drop,
     None,
+    /// Expect repeated sync parity and keep every valid field in capture order.
+    Progressive,
 }
 
 impl From<CliFieldOrderAction> for FieldOrderAction {
@@ -41,6 +43,7 @@ impl From<CliFieldOrderAction> for FieldOrderAction {
             CliFieldOrderAction::Duplicate => FieldOrderAction::Duplicate,
             CliFieldOrderAction::Drop => FieldOrderAction::Drop,
             CliFieldOrderAction::None => FieldOrderAction::None,
+            CliFieldOrderAction::Progressive => FieldOrderAction::Progressive,
         }
     }
 }

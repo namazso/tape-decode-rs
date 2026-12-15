@@ -169,7 +169,7 @@ fn fields_match(
     mt: &MtParams,
     compare_chroma: bool,
 ) -> bool {
-    if a.info.is_first_field != b.info.is_first_field {
+    if a.stitch_parity() != b.stitch_parity() {
         return false;
     }
     if a.info.sync_conf != b.info.sync_conf {

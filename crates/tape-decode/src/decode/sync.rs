@@ -301,7 +301,7 @@ fn hsync_start_line(is_ntsc: bool, first_field: bool, num_eq_pulses: f64) -> f64
 /// breaking ties when it is more confident than either field.
 fn decide_field_order(
     field_order_lengths: [f64; 4],
-    is_ntsc: bool,
+    (first_field_lengths, second_field_lengths): ([f64; 4], [f64; 4]),
     seed: Option<bool>,
     mut field_order_confidence: i64,
     fallback: Option<Line0FallbackResult>,
@@ -311,8 +311,6 @@ fn decide_field_order(
             Some(r) => (r.line0, r.first_field, r.first_field_confidence),
             None => (-1.0, -1, -1),
         };
-
-    let (first_field_lengths, second_field_lengths) = field_order_signatures(is_ntsc);
 
     let mut interlaced_field_boundaries_consensus = 0;
     let mut interlaced_field_boundaries_detected = 0;
@@ -380,6 +378,31 @@ fn decide_field_order(
     first_field
 }
 
+fn sync_signatures(is_ntsc: bool, progressive: bool) -> ([f64; 4], [f64; 4]) {
+    let (mut first, mut second) = field_order_signatures(is_ntsc);
+    if progressive {
+        // The closing vertical interval repeats the opening signature.
+        first.copy_within(..2, 2);
+        second.copy_within(..2, 2);
+    }
+    (first, second)
+}
+
+#[test]
+fn repeated_sync_identifies_either_parity() {
+    for (ntsc, lengths, first) in [
+        (false, [0.5; 4], true),
+        (false, [1.0; 4], false),
+        (true, [1.0, 0.5, 1.0, 0.5], true),
+        (true, [0.5, 1.0, 0.5, 1.0], false),
+    ] {
+        let signatures = sync_signatures(ntsc, true);
+        for seed in [None, Some(!first)] {
+            assert_eq!(decide_field_order(lengths, signatures, seed, 100, None), first);
+        }
+    }
+}
+
 fn get_first_hsync_loc(
     validpulses_type: &[PulseType],
     validpulses_start: &[f64],
@@ -391,6 +414,7 @@ fn get_first_hsync_loc(
     inter_field_state: &InterFieldState,
     last_field_offset_lines: f64,
     field_order_confidence: i64,
+    progressive: bool,
     fallback: Option<Line0FallbackResult>,
 ) -> GetFirstHsyncLocResult {
     // Only the fallback line-0 location is consulted below; the field-order hints
@@ -425,6 +449,9 @@ fn get_first_hsync_loc(
     // else to its first pulse; without any pulse the estimate below places
     // this field one on.
     let seed = (inter_field_state.prev_first_field != -1).then(|| {
+        if progressive {
+            return inter_field_state.prev_first_field == 1;
+        }
         let reference = vblank_pulses[..4]
             .iter()
             .copied()
@@ -441,14 +468,17 @@ fn get_first_hsync_loc(
         (inter_field_state.prev_first_field == 1) == (elapsed.rem_euclid(2) == 0)
     });
 
+    let signatures = sync_signatures(is_ntsc, progressive);
+    // A fallback parity guess can move a repeated field by a whole line.
+    let order_hint = fallback.filter(|_| !progressive || seed.is_none());
     let first_field = decide_field_order(
         field_order_lengths,
-        is_ntsc,
+        signatures,
         seed,
         field_order_confidence,
-        fallback,
+        order_hint,
     );
-    let (first_field_lengths, second_field_lengths) = field_order_signatures(is_ntsc);
+    let (first_field_lengths, second_field_lengths) = signatures;
 
     let line0loc_line = 0.0;
     let vsync_section_lines = num_eq_pulses / 2.0;
@@ -537,7 +567,12 @@ fn get_first_hsync_loc(
         0.0
     };
 
-    if first_vblank_valid_location_count != 0
+    // Repeated fields can have different durations despite identical parity.
+    if progressive && first_vblank_valid_location_count >= 3 {
+        first_hsync_loc = first_vblank_first_hsync_loc;
+        valid_location_count = first_vblank_valid_location_count;
+        offset = first_vblank_offset;
+    } else if first_vblank_valid_location_count != 0
         && last_vblank_valid_location_count != 0
         && first_vblank_hsync_estimate
             < last_vblank_hsync_estimate + VSYNC_TOLERANCE_LINES * meanlinelen
@@ -586,7 +621,7 @@ fn get_first_hsync_loc(
         offset = last_vblank_offset;
     }
 
-    let estimated_hsync_field_lines = if is_ntsc {
+    let estimated_hsync_field_lines = if is_ntsc && !progressive {
         previous_field_lines
     } else {
         current_field_lines
@@ -1404,6 +1439,7 @@ fn try_get_pulses_core(
     let frame_lines = spec.sys_frame_lines.line_count() as i64;
     let field_lines = (spec.sys_field_lines[0], spec.sys_field_lines[1]);
     let is_ntsc = spec.sys_frame_lines == LineSystem::Line525;
+    let progressive = spec.field_order_action == FieldOrderAction::Progressive;
 
     let to_inpx = |us: f64| usectoinpx(spec, us);
 
@@ -1572,7 +1608,7 @@ fn try_get_pulses_core(
                 _ => unreachable!("an accepted field's first hsync comes with its order"),
             };
             // The field after the previous one starts its line count after
-            // the previous line 0, with the opposite order.
+            // the previous line 0.
             let prev_line0_abs = inter_field_state.prev_first_hsync_readloc as f64
                 + inter_field_state.prev_first_hsync_loc
                 - hsync_start_line(is_ntsc, prev_first_field, num_pulses) * meanlinelen;
@@ -1583,7 +1619,12 @@ fn try_get_pulses_core(
             } as f64;
             expected_line0 =
                 Some(prev_line0_abs + prev_field_lines * meanlinelen - field.readloc as f64);
-            expected_first_field = Some(i64::from(!prev_first_field));
+            let expected = if progressive {
+                prev_first_field
+            } else {
+                !prev_first_field
+            };
+            expected_first_field = Some(i64::from(expected));
         }
 
         fallback = get_line0_fallback(
@@ -1616,6 +1657,7 @@ fn try_get_pulses_core(
         inter_field_state,
         prev_first_hsync_offset_lines,
         spec.rf_field_order_confidence,
+        progressive,
         fallback,
     );
 
