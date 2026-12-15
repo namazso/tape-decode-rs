@@ -36,12 +36,12 @@ fn atan2_fast(y: f32, x: f32) -> f32 {
     }
 }
 
+/// The phase step from angle `a` to angle `b`, wrapped to `[0, 2π)`, as a
+/// frequency in units of `freq`, less `offset`.
 #[inline(always)]
-fn unwrap_two(a: Complex32, b: Complex32, freq: f32, offset: f32) -> f32 {
+fn angle_step(a: f32, b: f32, freq: f32, offset: f32) -> f32 {
     use std::f32::consts::TAU;
 
-    let a = atan2_fast(a.im, a.re);
-    let b = atan2_fast(b.im, b.re);
     let diff = b - a;
     let diff = diff - (diff / TAU).floor() * TAU;
     // `offset` recenters the instantaneous-frequency output (e.g. by the
@@ -52,12 +52,15 @@ fn unwrap_two(a: Complex32, b: Complex32, freq: f32, offset: f32) -> f32 {
 }
 
 #[inline(always)]
-fn unwrap_more(a: &[Complex32; 8], b: &[Complex32; 8], out: &mut [f32; 8], freq: f32, offset: f32) {
-    for i in 0..8 {
-        out[i] = unwrap_two(a[i], b[i], freq, offset);
-    }
+fn angle(sample: Complex32) -> f32 {
+    atan2_fast(sample.im, sample.re)
 }
 
+/// The instantaneous frequency of `input` into `output[1..]`: each step is
+/// the wrapped difference of neighbouring sample angles. The angles of a
+/// chunk are taken once into a stack window that carries the chunk's last
+/// angle over as the next chunk's first, so both passes are plain lane-wise
+/// loops.
 #[inline(never)]
 pub(crate) fn unwrap_angles(
     input_slice: &[Complex32],
@@ -65,20 +68,28 @@ pub(crate) fn unwrap_angles(
     freq: f32,
     offset: f32,
 ) {
+    const CHUNK: usize = 64;
     let len = input_slice.len();
     assert_ne!(len, 0);
+    assert_eq!(output_slice.len(), len);
 
-    let big_chunks = (len - 1) / 8;
-    for i in 0..big_chunks {
-        let prevs_slice = &input_slice[i * 8..(i + 1) * 8];
-        let currs_slice = &input_slice[i * 8 + 1..(i + 1) * 8 + 1];
-        let outs_slice = &mut output_slice[i * 8 + 1..(i + 1) * 8 + 1];
-        let prevs = <&[Complex32; 8]>::try_from(prevs_slice).unwrap();
-        let currs = <&[Complex32; 8]>::try_from(currs_slice).unwrap();
-        let outs = <&mut [f32; 8]>::try_from(outs_slice).unwrap();
-        unwrap_more(prevs, currs, outs, freq, offset);
-    }
-    for i in big_chunks * 8..len - 1 {
-        output_slice[i + 1] = unwrap_two(input_slice[i], input_slice[i + 1], freq, offset);
+    let mut angles = [0.0f32; CHUNK + 1];
+    angles[0] = angle(input_slice[0]);
+    for (currs, outs) in input_slice[1..]
+        .chunks(CHUNK)
+        .zip(output_slice[1..].chunks_mut(CHUNK))
+    {
+        let count = currs.len();
+        for (angle_out, &sample) in angles[1..=count].iter_mut().zip(currs) {
+            *angle_out = angle(sample);
+        }
+        for ((out, &a), &b) in outs
+            .iter_mut()
+            .zip(&angles[..count])
+            .zip(&angles[1..=count])
+        {
+            *out = angle_step(a, b, freq, offset);
+        }
+        angles[0] = angles[count];
     }
 }

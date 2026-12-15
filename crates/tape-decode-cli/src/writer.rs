@@ -49,6 +49,10 @@ impl DecodeWriter {
         })
     }
 
+    pub(crate) fn field_count(&self) -> usize {
+        self.field_count
+    }
+
     pub(crate) fn write_writeable(
         &mut self,
         field: &WriteableField,

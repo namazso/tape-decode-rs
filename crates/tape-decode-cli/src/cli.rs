@@ -9,7 +9,8 @@ use std::sync::Arc;
 use anyhow::{bail, Context as _, Result};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
-use crate::decode::{calibrate_secam_lo_trim, decode_all, decode_all_mt, MtParams};
+use crate::decode::{calibrate_secam_lo_trim, decode_all};
+use crate::pipeline::decode_all_mt;
 use crate::fields_match::{f32_msre, wrapped_u16_msre};
 use crate::metadata::{PcmAudioParameters, TbcMetadataFull, VideoParameters};
 use crate::os;
@@ -287,21 +288,9 @@ struct DecodeArgs {
     #[arg(long, value_enum, ignore_case = true, default_value = "linear")]
     wow_interpolation_method: CliWowInterpolation,
 
-    /// Number of decoding threads; 0 decodes serially on a single thread.
+    /// Threads each for demodulation and for measuring and rendering fields; 0 decodes serially on a single thread.
     #[arg(long, default_value_t = 0)]
     mt_threads: usize,
-    /// Fields of distance between each thread's start, and the overlap width searched for a stitch.
-    #[arg(long, default_value_t = 20)]
-    mt_distance_size: u64,
-    /// Consecutive matching fields required to stitch one thread onto the next.
-    #[arg(long, default_value_t = 2)]
-    mt_overlap_count: usize,
-    /// Per-field MSRE threshold below which overlapping fields are treated as matching.
-    #[arg(long, default_value_t = 64.0)]
-    mt_threshold: f64,
-    /// Fraction of the largest per-sample deviations discarded before averaging when matching fields.
-    #[arg(long, default_value_t = 0.10)]
-    mt_trim_fraction: f64,
 
     /// Input RF capture file, or `-` to read from standard input.
     infile: PathBuf,
@@ -456,17 +445,6 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         ntscj: cli.ntscj,
     };
 
-    if cli.mt_threads != 0 {
-        if cli.mt_distance_size == 0 {
-            bail!("--mt-distance-size must be at least 1");
-        }
-        if cli.mt_overlap_count == 0 {
-            bail!("--mt-overlap-count must be at least 1");
-        }
-        if !(0.0..1.0).contains(&cli.mt_trim_fraction) {
-            bail!("--mt-trim-fraction must be in [0.0, 1.0)");
-        }
-    }
     if cli
         .metadata_out
         .as_deref()
@@ -574,14 +552,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
     if cli.mt_threads == 0 {
         decode_all(&mut reader, &mut writer, spec, start_offset)?;
     } else {
-        let mt = MtParams {
-            threads: cli.mt_threads,
-            distance_size: cli.mt_distance_size,
-            overlap_count: cli.mt_overlap_count,
-            threshold: cli.mt_threshold,
-            trim_fraction: cli.mt_trim_fraction,
-        };
-        decode_all_mt(reader, &mut writer, spec, mt, start_offset)?;
+        decode_all_mt(reader, &mut writer, spec, cli.mt_threads, start_offset)?;
     }
     Ok(())
 }

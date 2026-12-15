@@ -1,4 +1,6 @@
 use super::*;
+use crate::optimized::{boxcar_same_into, level_crossings, CROSSING_PAIRS};
+use std::cell::RefCell;
 
 /// Vertical-sync pulse classification. State order across a field boundary is
 /// HSYNC -> EQPL1 -> VSYNC -> EQPL2 -> HSYNC.
@@ -1589,7 +1591,7 @@ fn try_get_pulses_core(
         fallback = get_line0_fallback(
             &valid_samples,
             raw_pulses,
-            &field.data.video.demod_05,
+            field.data.video.demod_05(),
             vsync,
             field.inlinelen,
             frame_lines,
@@ -1658,7 +1660,7 @@ pub(crate) struct PulseResult {
 
 /// Sync pulses of a field, with the sync tip and blanking levels they were
 /// sliced between.
-struct SyncPulses {
+pub(super) struct SyncPulses {
     pulses: Vec<PulseSample>,
     sync_level: f32,
     blank_level: f32,
@@ -1688,7 +1690,20 @@ fn upper_median(values: impl Iterator<Item = f32>) -> Option<f32> {
 /// buffer), `None` past its end.
 fn window_median(data: &[f32], center: usize) -> Option<f32> {
     let window = data.get(center.saturating_sub(2)..(center + 3).min(data.len()))?;
-    upper_median(window.iter().copied())
+    match *window {
+        [a, b, c, d, e] => Some(median_of_five([a, b, c, d, e])),
+        _ => upper_median(window.iter().copied()),
+    }
+}
+
+/// Median of five values under `f32::total_cmp` by a fixed network: the
+/// median of the fifth value, the larger of the minima of the first two
+/// pairs and the smaller of their maxima.
+fn median_of_five(values: [f32; 5]) -> f32 {
+    let [a, b, c, d, e] = values.map(f32_total_order_key);
+    let low = a.min(b).max(c.min(d));
+    let high = a.max(b).min(c.max(d));
+    f32_from_total_order_key(low.min(high).max(low.max(high).min(e)))
 }
 
 /// Sync tip and blanking level estimates as the 5th and 25th percentiles of
@@ -1707,27 +1722,27 @@ fn level_estimates(smoothed: &[f32]) -> (f32, f32) {
 /// Pulses of `data` sliced at `level`, as `(fall, rise)` sample pairs with
 /// `data[fall] >= level > data[fall + 1]` and `data[rise] < level <= data[rise + 1]`.
 fn sliced_pulses(data: &[f32], level: f32) -> Vec<(usize, usize)> {
-    // Crossings are a few per line, so a chunk of sample pairs whose samples
+    // Crossings are a few per line, so a run of sample pairs whose samples
     // all lie on one side of the level is skipped on a vectorizable count,
-    // and only the rest is walked pair by pair.
-    const CHUNK: usize = 64;
+    // and only the rest is searched for crossings.
     let mut pulses = Vec::new();
     let mut fall = None;
     let last_pair = data.len().saturating_sub(1);
     let mut first = 0;
     while first < last_pair {
-        let end = (first + CHUNK).min(last_pair);
+        let end = (first + CROSSING_PAIRS).min(last_pair);
         let samples = &data[first..=end];
-        let below = samples.iter().filter(|&&v| v < level).count();
-        if below != 0 && below != samples.len() {
-            for (i, pair) in samples.windows(2).enumerate() {
-                let (a, b) = (pair[0], pair[1]);
-                if a >= level && b < level {
+        let below: u32 = samples.iter().map(|&v| u32::from(v < level)).sum();
+        if below != 0 && below as usize != samples.len() {
+            let (falls, rises) = level_crossings(samples, level);
+            let mut crossings = falls | rises;
+            while crossings != 0 {
+                let i = crossings.trailing_zeros() as usize;
+                crossings &= crossings - 1;
+                if falls >> i & 1 != 0 {
                     fall = Some(first + i);
-                } else if a < level && b >= level {
-                    if let Some(fall) = fall.take() {
-                        pulses.push((fall, first + i));
-                    }
+                } else if let Some(fall) = fall.take() {
+                    pulses.push((fall, first + i));
                 }
             }
         }
@@ -1809,9 +1824,29 @@ fn grid_support(falls: &[usize], line_len: f64) -> Vec<usize> {
 /// measured levels, keeping the pulses at half-line spacings from the
 /// hsync-width pulses that fit each other's grid, so the pulses of another
 /// recording across a gap or an overlap are dropped.
-fn find_sync_pulses(
+pub(super) fn find_sync_pulses(
     spec: &DecoderSpec,
-    field: &DecodedField,
+    demod_05: &[f32],
+    estimates: Option<(f32, f32)>,
+) -> SyncPulses {
+    thread_local! {
+        /// The smoothed field, reused across fields: a fresh field-sized
+        /// buffer would be fresh pages from the system every time.
+        static SMOOTHED: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    }
+    // A boxcar about one sync transition long takes the burst and any pilot
+    // tone out of the slicing.
+    let window = (usectoinpx(spec, 0.22) as usize).max(3) | 1;
+    SMOOTHED.with_borrow_mut(|smoothed| {
+        boxcar_same_into(demod_05, window, smoothed);
+        slice_sync_pulses(spec, smoothed, estimates)
+    })
+}
+
+/// `find_sync_pulses` on the field's smoothed `demod_05`.
+fn slice_sync_pulses(
+    spec: &DecoderSpec,
+    smoothed: &[f32],
     estimates: Option<(f32, f32)>,
 ) -> SyncPulses {
     let to_inpx = |us: f64| usectoinpx(spec, us);
@@ -1821,25 +1856,20 @@ fn find_sync_pulses(
     let porch_len = to_inpx(spec.sys_active_video_us[0] - spec.sys_hsync_pulse_us - 2.0);
     let line_len = to_inpx(spec.sys_line_period).round_ties_even();
 
-    // A boxcar about one sync transition long takes the burst and any pilot
-    // tone out of the slicing.
-    let window = (to_inpx(0.22) as usize).max(3) | 1;
-    let smoothed = boxcar_same(&field.data.video.demod_05, window);
-
-    let (sync_est, blank_est) = estimates.unwrap_or_else(|| level_estimates(&smoothed));
+    let (sync_est, blank_est) = estimates.unwrap_or_else(|| level_estimates(smoothed));
 
     let hsync_width = |&(fall, rise): &(usize, usize)| {
         let width = (rise - fall) as f64;
         width > hsync_len * 0.6 && width < hsync_len * 1.4
     };
     let mut candidates: Vec<HsyncCandidate> =
-        sliced_pulses(&smoothed, (sync_est + blank_est) / 2.0)
+        sliced_pulses(smoothed, (sync_est + blank_est) / 2.0)
             .into_iter()
             .filter(hsync_width)
             .map(|(fall, rise)| HsyncCandidate {
                 fall,
-                sync_level: window_median(&smoothed, (fall + rise) / 2).unwrap_or(sync_est),
-                porch_level: window_median(&smoothed, (rise as f64 + porch_len * 0.5) as usize)
+                sync_level: window_median(smoothed, (fall + rise) / 2).unwrap_or(sync_est),
+                porch_level: window_median(smoothed, (rise as f64 + porch_len * 0.5) as usize)
                     .unwrap_or(blank_est),
             })
             .collect();
@@ -1874,7 +1904,7 @@ fn find_sync_pulses(
     // it: a pulse is kept when an hsync-width pulse that fits the grid of
     // the others lies within reach at such a spacing.
     let midpoint = (sync_level + blank_level) / 2.0;
-    let sliced = sliced_pulses(&smoothed, midpoint);
+    let sliced = sliced_pulses(smoothed, midpoint);
     let hsync_falls: Vec<usize> = sliced
         .iter()
         .filter(|pulse| hsync_width(pulse))
@@ -1890,18 +1920,25 @@ fn find_sync_pulses(
     let half_line = grid_line_len / 2.0;
     let half_lines_reach = 2.0 * GRID_REACH_LINES as f64;
     let jitter = grid_line_len * GRID_JITTER_LINES;
+    // Grid falls further from a pulse than this are off every spacing
+    // within reach.
+    let reach = (half_lines_reach * half_line + jitter) as usize + 1;
     let pulses: Vec<PulseSample> = sliced
         .iter()
         .filter(|&&(fall, _)| {
-            grid_falls.iter().any(|&grid_fall| {
-                on_grid(
-                    fall.abs_diff(grid_fall) as f64,
-                    half_line,
-                    0.0,
-                    half_lines_reach,
-                    jitter,
-                )
-            })
+            let first = grid_falls.partition_point(|&grid_fall| grid_fall + reach < fall);
+            grid_falls[first..]
+                .iter()
+                .take_while(|&&grid_fall| grid_fall <= fall + reach)
+                .any(|&grid_fall| {
+                    on_grid(
+                        fall.abs_diff(grid_fall) as f64,
+                        half_line,
+                        0.0,
+                        half_lines_reach,
+                        jitter,
+                    )
+                })
         })
         .map(|&(fall, rise)| {
             let edge = |i: usize| crossing(i, smoothed[i] - midpoint, smoothed[i + 1] - midpoint);
@@ -1926,13 +1963,18 @@ pub(crate) fn try_get_pulses(
     spec: &DecoderSpec,
     inter_field_state: &InterFieldState,
     do_level_detect: bool,
+    detected: Option<SyncPulses>,
 ) -> Option<PulseResult> {
-    // Without level detection the field is sliced between the working levels.
-    let estimates = (!do_level_detect).then(|| {
+    // `detected` is the field's pulse search with level detection when it was
+    // already made; without level detection the field is sliced between the
+    // working levels.
+    let found = if do_level_detect {
+        detected.unwrap_or_else(|| find_sync_pulses(spec, field.data.video.demod_05(), None))
+    } else {
         let levels = inter_field_state.levels;
-        (levels.iretohz(spec.sys_vsync_ire), levels.ire0)
-    });
-    let found = find_sync_pulses(spec, field, estimates);
+        let estimates = (levels.iretohz(spec.sys_vsync_ire), levels.ire0);
+        find_sync_pulses(spec, field.data.video.demod_05(), Some(estimates))
+    };
 
     let mut levels = inter_field_state.levels;
     let adjust = spec.rf_ire0_adjust;

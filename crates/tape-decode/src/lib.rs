@@ -6,8 +6,10 @@ mod request;
 mod spec;
 
 pub use decode::{
-    Decoder, DecoderMetadata, DropOuts, FieldInfoEntry, LumaOutput, VitsMetrics, WriteableField,
-    BLOCKSIZE,
+    expected_track_phase, BlockInput, CarrierStep, ChromaCarrier, ConversionLoState, Decoder,
+    DecoderMetadata, DemodBlocks, DropOuts, FieldInfoEntry, FieldJob, FieldOrder, FieldRender,
+    FieldSequencer, LocatedField, LumaOutput, MeasuredField, PendingChroma, RawBlock,
+    UnwrittenField, VitsMetrics, WriteableField, BLOCKSIZE,
 };
 pub use request::{
     BoostBpf, BoostRampFilter, ColorSystem, DecodeOptions, DecodeProfile, DecodeRequest,

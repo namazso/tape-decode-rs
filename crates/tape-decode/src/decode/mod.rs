@@ -17,16 +17,20 @@ use serde::{Deserialize, Serialize};
 
 mod chroma;
 mod demodblock;
+mod demodpool;
 mod dropouts;
 mod field;
 mod secam;
 mod sync;
 mod vits;
 
-use chroma::{color_framed, decode_chroma};
+use chroma::{color_framed, finish_chroma, secam_servo_offset, tbc_chroma, ChromaTbc};
 pub(crate) use chroma::ChromaFftFilter;
 use demodblock::decode_video_block;
+pub use demodpool::{BlockInput, DemodBlocks, RawBlock};
+use demodpool::{FieldBlocks, FieldVideo, GatheredField};
 use dropouts::detect_dropouts_rf;
+pub use field::expected_track_phase;
 use field::predecode_field_from_rawdecode;
 use vits::compute_vits_metrics;
 
@@ -209,14 +213,6 @@ fn fft_real_f32(input: &[f32], forward_fft: &dyn Fft<f32>) -> Vec<Complex32> {
         .collect::<Vec<_>>();
     fft_in_place_f32(&mut output, forward_fft, false);
     output
-}
-
-fn ifft_complex_owned_f32(
-    mut buffer: Vec<Complex32>,
-    inverse_fft: &dyn Fft<f32>,
-) -> Vec<Complex32> {
-    fft_in_place_f32(&mut buffer, inverse_fft, true);
-    buffer
 }
 
 /// Analytic-signal spectrum from the `n/2 + 1` unique bins: keep DC and
@@ -429,21 +425,6 @@ fn mean(samples: &[f64]) -> f64 {
     samples.iter().sum::<f64>() / samples.len() as f64
 }
 
-fn shift_chroma_and_remove_dc(mut output: Vec<f32>, move_by: isize) -> Vec<f32> {
-    if output.is_empty() {
-        return output;
-    }
-
-    roll(&mut output, move_by);
-
-    let mean = sum_algebraic(&output) / output.len() as f32;
-    for sample in output.iter_mut() {
-        *sample -= mean;
-    }
-
-    output
-}
-
 /// Microseconds to input samples.
 fn usectoinpx(spec: &DecoderSpec, x: f64) -> f64 {
     x * spec.freq
@@ -546,6 +527,11 @@ struct BurstLock {
 }
 
 pub const BLOCKSIZE: usize = 32 * 1024;
+/// Fields past the one being located whose blocks are gathered ahead.
+const PREDICTED_FIELDS: usize = 3;
+/// Lines a field's start may stray from its nominal place, per field ahead,
+/// for the prediction of the blocks it is read from.
+const PREDICTION_MARGIN_LINES: u64 = 2;
 pub(crate) const BLOCKCUT: usize = 1024;
 pub(crate) const BLOCKCUT_END: usize = 1024;
 const DOD_MERGE_THRESHOLD: isize = 30;
@@ -658,18 +644,21 @@ impl<T: Float + std::iter::Sum> StackableMa<T> {
 /// way, in Hz.
 pub(crate) const SECAM_LO_TRIM_LIMIT_HZ: f64 = 10e3;
 
-// Mutable state of the ME-SECAM chroma up-conversion: the carrier servo's
-// smoothed rest carrier pair offset trims the conversion LO, and the
-// heterodyne carries its phase on from field to field.
+/// The state of the ME-SECAM chroma up-conversion that carries over from
+/// field to field: the carrier servo's smoothed rest carrier pair offset
+/// trims the conversion LO, and the heterodyne carries its phase on.
+/// Fields reach it in input order through [`Self::advance`], each with the
+/// [`CarrierStep`] measured from it alone; everything else of their chroma
+/// is independent of other fields.
 #[derive(Clone)]
-struct ConversionLoState {
+pub struct ConversionLoState {
     servo_avg: StackableMa<f64>,
     /// Carrier phase at the start of the next field, in cycles.
     phase: f64,
 }
 
 impl ConversionLoState {
-    fn new(spec: &DecoderSpec) -> Self {
+    pub fn new(spec: &DecoderSpec) -> Self {
         let mut servo_avg = StackableMa::new(2, 60);
         if let Some(seed) = spec.secam_lo_trim {
             // Pushed past the watermark so it applies from the first field;
@@ -684,13 +673,24 @@ impl ConversionLoState {
         }
     }
 
-    /// The heterodyne of a field of `samples` output samples, with the LO
-    /// trimmed by the servo's settled average, quantized to 10 Hz steps so
-    /// measurement noise does not dither it. The carrier phase continues
-    /// from where the previous field's ended, so a trim change only changes
-    /// the frequency; a phase step in the restored FM carrier would be a
-    /// chroma click to a SECAM decoder.
-    fn heterodyne(&mut self, spec: &DecoderSpec, samples: usize) -> Vec<Vec<f32>> {
+    /// Take the next field's step: its servo measurement, then its carrier,
+    /// with the LO trimmed by the servo's settled average, quantized to 10 Hz
+    /// steps so measurement noise does not dither it. The carrier phase
+    /// continues from where the previous field's ended, so a trim change only
+    /// changes the frequency; a phase step in the restored FM carrier would
+    /// be a chroma click to a SECAM decoder. A color-killed field neither
+    /// measures nor advances the carrier, and has none.
+    pub fn advance(&mut self, spec: &DecoderSpec, step: CarrierStep) -> Option<ChromaCarrier> {
+        let CarrierStep::Upconverts {
+            servo_offset,
+            samples,
+        } = step
+        else {
+            return None;
+        };
+        if let Some(offset) = servo_offset {
+            self.servo_avg.push(offset);
+        }
         let lo_trim = self
             .servo_avg
             .has_values()
@@ -704,43 +704,60 @@ impl ConversionLoState {
             .decoder_chroma_conversion_lo
             .expect("conversion LO state without a conversion LO");
         let het_wave_scale = (conversion_lo + lo_trim) / spec.tbc_sample_rate();
-        let heterodyne = gen_chroma_heterodyne(
+        let carrier = ChromaCarrier {
             het_wave_scale,
+            phase: self.phase,
+        };
+        self.phase = (self.phase + het_wave_scale * samples as f64).rem_euclid(1.0);
+        Some(carrier)
+    }
+}
+
+/// What a field contributes to the [`ConversionLoState`], from the field
+/// alone.
+#[derive(Clone, Copy)]
+pub enum CarrierStep {
+    /// The color killer blanked the field's chroma.
+    Killed,
+    /// The field's chroma is upconverted over `samples` output samples, after
+    /// the servo takes its measurement, if any.
+    Upconverts {
+        servo_offset: Option<f64>,
+        samples: usize,
+    },
+}
+
+/// A field's ME-SECAM conversion carrier.
+pub struct ChromaCarrier {
+    het_wave_scale: f64,
+    /// Carrier phase at the start of the field, in cycles.
+    phase: f64,
+}
+
+impl ChromaCarrier {
+    fn heterodyne(&self, spec: &DecoderSpec) -> Vec<Vec<f32>> {
+        gen_chroma_heterodyne(
+            self.het_wave_scale,
             std::f64::consts::TAU * self.phase,
             spec.fieldlen(),
-        );
-        self.phase = (self.phase + het_wave_scale * samples as f64).rem_euclid(1.0);
-        heterodyne
+        )
     }
 }
 
-fn roll<T>(values: &mut [T], shift: isize) {
-    if values.is_empty() {
-        return;
-    }
-    let len = values.len() as isize;
-    let shift = shift.rem_euclid(len) as usize;
-    values.rotate_right(shift);
-}
-
-#[derive(Clone)]
-struct VideoChannels {
-    demod: Vec<f32>,
-    demod_05: Vec<f32>,
-    demod_burst: Vec<f32>,
-    envelope: Vec<f32>,
+/// Where a block's demodulated channels go: `usable_blocksize` samples
+/// each, and the burst channel only with chroma processing.
+struct BlockOutput<'a> {
+    demod: &'a mut [f32],
+    demod_05: &'a mut [f32],
+    demod_burst: Option<&'a mut [f32]>,
+    envelope: &'a mut [f32],
 }
 
 #[derive(Clone)]
 struct FieldData {
-    video: VideoChannels,
+    video: FieldVideo,
     startloc: u64,
     input_len: usize,
-}
-
-#[derive(Clone)]
-struct PrevFieldState {
-    burst_start_line: i64,
 }
 
 #[derive(Clone)]
@@ -749,8 +766,6 @@ struct InterFieldState {
     prev_first_hsync_loc: f64,
     prev_first_hsync_diff: f64,
     prev_first_field: i64,
-    /// The chroma track phase the next field's burst lock starts from.
-    track_phase: i64,
     compute_linelocs_issues: bool,
     /// The working video levels; with `--use-saved-levels` the next field is
     /// sliced between them instead of re-detecting its levels.
@@ -764,7 +779,6 @@ impl InterFieldState {
             prev_first_hsync_loc: -1.0,
             prev_first_hsync_diff: -1.0,
             prev_first_field: -1,
-            track_phase: spec.track_phase.unwrap_or(0),
             compute_linelocs_issues: false,
             levels: VideoLevels::nominal(spec),
         }
@@ -774,7 +788,8 @@ impl InterFieldState {
 #[derive(Clone)]
 struct DecodedField {
     data: FieldData,
-    prevfield: Option<PrevFieldState>,
+    /// Whether the field located before this one was valid.
+    follows_valid_field: bool,
     readloc: u64,
     inlinelen: f64,
     outlinelen: usize,
@@ -903,9 +918,7 @@ impl WriteableField {
     }
 
     /// Number the field for its position in the output and derive the
-    /// metadata that follows from it: the decoder numbers each field as it
-    /// emits it, and the multithreaded stitch renumbers a worker's fields
-    /// onto the global sequence.
+    /// metadata that follows from it, as the field is emitted in order.
     pub fn set_sequence_position(&mut self, seq_no: usize) {
         self.info.seq_no = seq_no;
         self.info.field_phase_id = self
@@ -1132,9 +1145,9 @@ fn downscale_raw_vec(
     let eval_count = outsamples + outline_offset;
     let (dsout, median, mad) = {
         let channel = if use_burst_channel {
-            field.data.video.demod_burst.as_slice()
+            field.data.video.demod_burst()
         } else {
-            field.data.video.demod.as_slice()
+            field.data.video.demod()
         };
         scale_field(
             channel,
@@ -1193,19 +1206,225 @@ impl OutputSequence {
     }
 }
 
-// Minimal state needed to progress a decode: the immutable spec, the running
-// input offset, and the speculative-predecode/field-ordering memory.
-pub struct Decoder {
+/// One entry of the output sequence [`Decoder::decode_jobs`] produces.
+pub enum FieldJob {
+    /// A field to render and write.
+    Render(Box<FieldRender>),
+    /// The last field written of the given order, written again as a
+    /// duplicate at position `seq_no` in place of a skipped field.
+    Duplicate { first_field: bool, seq_no: usize },
+    /// A field decoded but not written, under a chroma carrier whose phase
+    /// continues from field to field (see
+    /// [`DecoderSpec::chroma_phase_continuous`]): it still advances the
+    /// carrier, by [`UnwrittenField::carrier_step`].
+    Unwritten(Box<UnwrittenField>),
+}
+
+/// See [`FieldJob::Unwritten`].
+pub struct UnwrittenField(DecodedField);
+
+impl UnwrittenField {
+    /// The field's step of the [`ConversionLoState`]: all its chroma that
+    /// would be observable. Only the servo needs its chroma time-base
+    /// corrected.
+    pub fn carrier_step(self, spec: &DecoderSpec) -> CarrierStep {
+        let mut field = self.0;
+        if field.burst_start_line() == -1 {
+            return CarrierStep::Killed;
+        }
+        let servo_offset = spec.rf_secam_carrier_servo.then(|| {
+            // Stale from before the burst refinement; see `render_picture`.
+            field.wow_analysis = None;
+            match tbc_chroma(&mut field, spec) {
+                Some(ChromaTbc::Corrected(chroma)) => secam_servo_offset(&field, spec, &chroma),
+                _ => unreachable!("an unwritten field has chroma output and no color kill"),
+            }
+        });
+        CarrierStep::Upconverts {
+            servo_offset: servo_offset.flatten(),
+            samples: field.outlinecount * field.outlinelen,
+        }
+    }
+}
+
+/// A located, ordered and numbered field whose picture is still to be made:
+/// everything left depends on this field alone.
+pub struct FieldRender {
+    field: DecodedField,
+    info: FieldInfoEntry,
+    seq_no: usize,
+    color_framed: bool,
+}
+
+impl FieldRender {
+    /// Render the picture, its dropouts and VITS metrics. Formats whose
+    /// chroma carrier phase continues from field to field (see
+    /// [`DecoderSpec::chroma_phase_continuous`]) finish their chroma with
+    /// the carrier instead: [`Self::render_picture`].
+    pub fn render(self, spec: &DecoderSpec) -> WriteableField {
+        assert!(
+            !spec.chroma_phase_continuous(),
+            "a phase-continuous chroma carrier finishes with its carrier"
+        );
+        self.render_picture(spec).finish(spec, None)
+    }
+
+    /// Render all but the chroma upconversion, which
+    /// [`PendingChroma::finish`] completes.
+    pub fn render_picture(mut self, spec: &DecoderSpec) -> PendingChroma {
+        let field_obj = &mut self.field;
+        // Predecode populated the wow-analysis cache before the burst
+        // refinement of the line locations, so it is stale now. Drop it; the
+        // luma pass below recomputes with the final ones and the chroma pass
+        // then reuses that.
+        field_obj.wow_analysis = None;
+        let mut luma = downscale_raw_vec(field_obj, &spec.sinc_lut, false, 0.0, None);
+        if spec.rf_y_comb != 0.0 {
+            luma = y_comb(&luma, field_obj.outlinelen, spec.rf_y_comb);
+        }
+
+        let picture_luma = if spec.rf_export_raw_tbc {
+            LumaOutput::Raw(luma)
+        } else {
+            let mut ire0 = spec.sys_ire0;
+            let mut hz_ire = spec.sys_hz_ire;
+            let adjust = spec.rf_ire0_adjust;
+            if luma.len() == field_obj.outlinecount * field_obj.outlinelen {
+                let windows = &spec.ire0_adjust_windows;
+                if adjust.backporch {
+                    ire0 = picture_line_level(&luma, field_obj.outlinelen, &windows.back_porch);
+                    tracing::debug!(ire0, "calculated ire0");
+                }
+                if adjust.hsync {
+                    // The sync tip sits vsync_ire below ire0, so its measured
+                    // distance rescales hz_ire.
+                    let hsync_level =
+                        picture_line_level(&luma, field_obj.outlinelen, &windows.sync_tip);
+                    hz_ire = (ire0 - hsync_level) / -spec.sys_vsync_ire;
+                    tracing::debug!(hz_ire, "calculated hz_ire");
+                    // A dropout or sync loss can put the same level in both
+                    // windows.
+                    if !hz_ire.is_finite() || hz_ire == 0.0 {
+                        tracing::warn!(
+                            ire0,
+                            hsync_level,
+                            "degenerate hz_ire from the hsync level, keeping the working one"
+                        );
+                        hz_ire = field_obj.levels.hz_ire;
+                    }
+                }
+            }
+            LumaOutput::Encoded(hz_to_output_array(
+                spec,
+                &luma,
+                ire0,
+                hz_ire,
+                field_obj.out_scale.unwrap(),
+            ))
+        };
+        let chroma = tbc_chroma(field_obj, spec);
+        let carrier_step = match &chroma {
+            Some(ChromaTbc::Corrected(chroma)) => CarrierStep::Upconverts {
+                servo_offset: secam_servo_offset(field_obj, spec, chroma),
+                samples: chroma.len(),
+            },
+            _ => CarrierStep::Killed,
+        };
+
+        if spec.do_dod {
+            let (dropout_lines, dropout_starts, dropout_ends) =
+                detect_dropouts_rf(spec, field_obj, DOD_MERGE_THRESHOLD, DOD_MIN_LENGTH);
+            if !dropout_lines.is_empty() {
+                self.info.drop_outs = Some(DropOuts {
+                    field_line: dropout_lines,
+                    startx: dropout_starts,
+                    endx: dropout_ends,
+                });
+            }
+        }
+        self.info.vits_metrics = compute_vits_metrics(spec, field_obj, &picture_luma);
+
+        PendingChroma {
+            render: self,
+            luma: picture_luma,
+            chroma,
+            carrier_step,
+        }
+    }
+}
+
+/// A field rendered but for its chroma upconversion, the part that under a
+/// phase-continuous chroma carrier (see
+/// [`DecoderSpec::chroma_phase_continuous`]) waits on the fields before it.
+pub struct PendingChroma {
+    render: FieldRender,
+    luma: LumaOutput,
+    chroma: Option<ChromaTbc>,
+    carrier_step: CarrierStep,
+}
+
+impl PendingChroma {
+    /// The field's step of the [`ConversionLoState`].
+    pub fn carrier_step(&self) -> CarrierStep {
+        self.carrier_step
+    }
+
+    /// Upconvert the chroma and complete the field, under a
+    /// phase-continuous chroma carrier with the field's `carrier`.
+    pub fn finish(self, spec: &DecoderSpec, carrier: Option<ChromaCarrier>) -> WriteableField {
+        let render = self.render;
+        let picture_chroma = self
+            .chroma
+            .map(|tbc| finish_chroma(&render.field, spec, tbc, carrier.as_ref()));
+        let mut field = WriteableField::new(
+            render.info,
+            self.luma,
+            picture_chroma,
+            &render.field,
+            render.color_framed,
+        );
+        field.set_sequence_position(render.seq_no);
+        field
+    }
+}
+
+/// A field located on the input whose bursts are still to be measured.
+pub struct LocatedField(DecodedField);
+
+impl LocatedField {
+    /// Measure the field's bursts, independently of other fields, expecting
+    /// it to start from the chroma track phase `track_phase` (see
+    /// [`FieldOrder::track_phase`]); another costs its ordering the
+    /// measurement.
+    pub fn measure(mut self, spec: &DecoderSpec, track_phase: i64) -> MeasuredField {
+        let bursts = field::measure_bursts(&mut self.0, spec, track_phase);
+        MeasuredField {
+            field: self.0,
+            bursts,
+        }
+    }
+}
+
+/// A located field with its bursts measured, to be ordered.
+pub struct MeasuredField {
+    field: DecodedField,
+    bursts: Option<field::BurstMeasurements>,
+}
+
+/// Locks the measured fields' heterodyne to their bursts and orders and
+/// numbers them into jobs, taking them in the order they were located: the
+/// chroma track phase and the color killer carry over from field to field.
+pub struct FieldOrder {
     spec: Arc<DecoderSpec>,
-    fdoffset: u64,
-    fdoffset_frac: f64,
-    inter_field_state: InterFieldState,
-    conversion_lo: Option<ConversionLoState>,
+    /// The chroma track phase the next field's burst lock starts from.
+    track_phase: i64,
+    /// The color killer state of the last field.
+    burst_start_line: i64,
     output: OutputSequence,
     metadata_field: Option<MetadataFieldState>,
-    lastvalidfield: Vec<Option<WriteableField>>,
-    pending_result: Option<DecodeFieldResult>,
-    has_pending: bool,
+    /// Whether a field of each order (indexed by `is_first_field`) has been
+    /// written, so one can be duplicated.
+    written_orders: [bool; 2],
     duplicate_prev_field: bool,
     /// Set while the detected field order runs one field out of step with
     /// the written sequence (a skipped field under `FieldOrderAction::None`):
@@ -1213,406 +1432,185 @@ pub struct Decoder {
     order_inverted: bool,
 }
 
-impl Decoder {
-    pub fn new(spec: Arc<DecoderSpec>, fdoffset: u64) -> Self {
-        let inter_field_state = InterFieldState::new(&spec);
-        let conversion_lo = spec
-            .chroma_phase_continuous()
-            .then(|| ConversionLoState::new(&spec));
+impl FieldOrder {
+    pub fn new(spec: Arc<DecoderSpec>) -> Self {
         Self {
+            track_phase: spec.track_phase.unwrap_or(0),
             spec,
-            fdoffset,
-            fdoffset_frac: 0.0,
-            inter_field_state,
-            conversion_lo,
+            burst_start_line: 0,
             output: OutputSequence::default(),
             metadata_field: None,
-            lastvalidfield: vec![None, None],
-            pending_result: None,
-            has_pending: false,
+            written_orders: [false; 2],
             duplicate_prev_field: true,
             order_inverted: false,
         }
     }
 
-    /// Decode as many fields as the window `data` allows. `data` is a window
-    /// of the input samples starting at absolute sample offset `data_start`;
-    /// `final_chunk` is set only when it reaches the true end of input.
-    /// Returns the absolute offset before which input is no longer needed
-    /// (so the caller can drop or skip past it) together with the fields
-    /// produced. When more input is needed mid-field, decoding pauses with
-    /// state intact so a later call with an extended window resumes it
-    /// bit-identically.
-    ///
-    /// The window must start at or before the first sample the decoder
-    /// reads: the offset the previous call returned, or for the first call
-    /// the one a call with an empty window reports.
-    pub fn decode(
-        &mut self,
-        data: &[f32],
-        data_start: u64,
-        final_chunk: bool,
-    ) -> (u64, Vec<WriteableField>) {
-        let data_start = data_start as usize;
-        let readlen = self.spec.readlen();
-        let blocksize = BLOCKSIZE;
-        let usable_blocksize = self.spec.usable_blocksize();
+    /// The chroma track phase the next field starts from.
+    pub fn track_phase(&self) -> i64 {
+        self.track_phase
+    }
+
+    /// The jobs of the next located field, in output order.
+    pub fn order(&mut self, measured: MeasuredField) -> Vec<FieldJob> {
+        let MeasuredField {
+            field: mut field_obj,
+            bursts,
+        } = measured;
         let bytes_per_field = self.spec.bytes_per_field();
+        if let Some(mut bursts) = bursts {
+            let prev_burst_start_line = if field_obj.follows_valid_field {
+                self.burst_start_line
+            } else {
+                0
+            };
+            self.track_phase = field::lock_bursts(
+                &mut field_obj,
+                &self.spec,
+                &mut bursts,
+                self.track_phase,
+                prev_burst_start_line,
+            );
+        }
+        field::shift_to_iq_axes(&mut field_obj, &self.spec);
+        self.burst_start_line = field_obj.burst_start_line();
+        self.metadata_field = Some(MetadataFieldState {
+            out_scale: field_obj.out_scale.unwrap(),
+            outlinecount: field_obj.outlinecount,
+        });
 
-        let mut output: Vec<WriteableField> = Vec::new();
+        let mut jobs = Vec::new();
+        let detected_first_field = field_obj.is_first_field.unwrap_or(false);
+        let file_loc = field_obj.output_start_sample().round() as u64;
+        // The output starts on a first field.
+        if self.output.len != 0 || detected_first_field {
+            // How many fields an invalid stretch lost is unknown, so the
+            // inversion established before it no longer holds.
+            if !field_obj.follows_valid_field {
+                self.order_inverted = false;
+            }
+            let mut is_first_field = detected_first_field ^ self.order_inverted;
+            // A field of the other order written before this one.
+            let mut duplicate = false;
+            let mut sync_conf = sync_confidence_from_linelocs(&field_obj);
+            let disk_loc = roundfloat(file_loc as f64 / bytes_per_field as f64, 1);
 
-        let mut done = false;
-        while !done {
-            let mut field_done = false;
-            let mut picture_luma: Option<LumaOutput> = None;
-            let mut picture_chroma: Option<Vec<u16>> = None;
-            let mut field: Option<DecodedField> = None;
+            let color_framed = color_framed(&self.spec, &field_obj);
+            let mut write_field = true;
 
-            while !field_done {
-                let (decoded_field, decoded_offset) = if !self.has_pending {
-                    (None, Some(0.0))
-                } else if let Some(pending) = self.pending_result.take() {
-                    (Some(pending.field), Some(pending.offset))
+            // Decode-fault bitmap.
+            let mut decode_faults = 0i64;
+
+            // Interlaced video requires alternating fields. Handle cases where
+            // fields repeat (recording breaks, progressive content, etc.).
+            if self.output.last_written == Some(is_first_field) {
+                let [previous, before_previous] = self.output.decoded;
+                let previous = previous.expect("a written field was decoded");
+                // The spacing of this and the previous decoded field's
+                // first output lines, in fields.
+                let distance_from_previous_field =
+                    (file_loc as f64 - previous.file_loc as f64) / bytes_per_field as f64;
+                // Three consecutive fields detected with one order are
+                // progressive material, written alternating.
+                if previous.detected_first_field == detected_first_field
+                    && before_previous
+                        .is_some_and(|field| field.detected_first_field == detected_first_field)
+                    && inrange(distance_from_previous_field, 0.9, 1.1)
+                {
+                    tracing::warn!("Detected progressive video content..., manually flipping the field order to compensate");
+                    decode_faults |= 1;
+                    sync_conf = 10;
+                    is_first_field = !is_first_field;
                 } else {
-                    (None, None)
-                };
-
-                let scheduled_prevfield = decoded_field
-                    .as_ref()
-                    .filter(|field_obj| field_obj.valid)
-                    .map(|field_obj| PrevFieldState {
-                        burst_start_line: field_obj.burst_start_line(),
-                    });
-                let pending_frac = self.fdoffset_frac + decoded_offset.unwrap_or(0.0);
-                let scheduled_readloc_value = (self.fdoffset as i64 - BLOCKCUT as i64
-                    + pending_frac.floor() as i64)
-                    .max(0) as u64;
-                let readloc_block = scheduled_readloc_value as usize / blocksize;
-                let numblocks = (readlen / blocksize) + 2;
-                let block_begin = readloc_block * blocksize;
-                let block_end = block_begin + (numblocks * blocksize);
-                let requested_begin = block_begin / usable_blocksize;
-                let requested_end = (block_end / usable_blocksize) + 1;
-
-                // The field needs blocks [requested_begin, requested_end), each a
-                // BLOCKSIZE window at absolute offset `b * usable_blocksize`. If the
-                // current window does not cover all of them and more input may still
-                // arrive, pause here: hand the pending field back untouched and
-                // report `requested_begin`'s block as the earliest offset still
-                // needed. The blocks already in hand are not decoded now, as the
-                // resumed call decodes the whole set again.
-                let needed_end = (requested_end - 1) * usable_blocksize + BLOCKSIZE;
-                if needed_end > data_start + data.len() && !final_chunk {
-                    if let Some(field) = decoded_field {
-                        self.pending_result = Some(DecodeFieldResult {
-                            field,
-                            offset: decoded_offset.unwrap_or(0.0),
-                        });
-                    }
-                    return ((requested_begin * usable_blocksize) as u64, output);
-                }
-
-                // Every block contributes exactly `usable_blocksize` samples per
-                // channel, so the field buffers are sized up front and each
-                // block appends straight into them.
-                let field_capacity = (requested_end - requested_begin) * usable_blocksize;
-                let mut video = VideoChannels {
-                    demod: Vec::with_capacity(field_capacity),
-                    demod_05: Vec::with_capacity(field_capacity),
-                    demod_burst: Vec::with_capacity(field_capacity),
-                    envelope: Vec::with_capacity(field_capacity),
-                };
-                let mut completed_blocks = true;
-                assert!(
-                    data_start <= requested_begin * usable_blocksize,
-                    "the data window starts at sample {data_start}, past the first needed block at {}",
-                    requested_begin * usable_blocksize
-                );
-                for b in requested_begin..requested_end {
-                    // Only decode a full BLOCKSIZE window; a short tail at the true
-                    // end of input leaves the sequence incomplete and ends decoding.
-                    let start = b * usable_blocksize - data_start;
-                    let Some(rawdata) = data.get(start..start + BLOCKSIZE) else {
-                        completed_blocks = false;
-                        break;
-                    };
-                    decode_video_block(rawdata, &self.spec, &mut video);
-                }
-                self.pending_result = if completed_blocks {
-                    let rawdecode = FieldData {
-                        startloc: ((block_begin / usable_blocksize) * usable_blocksize) as u64,
-                        input_len: video.demod.len(),
-                        video,
-                    };
-                    Some(predecode_field_from_rawdecode(
-                        rawdecode,
-                        &self.spec,
-                        scheduled_prevfield,
-                        &mut self.inter_field_state,
-                        scheduled_readloc_value,
-                    ))
-                } else {
-                    None
-                };
-                self.has_pending = true;
-
-                if decoded_field.is_some() {
-                    let advanced = self.fdoffset_frac + decoded_offset.unwrap_or(0.0);
-                    let whole = advanced.floor();
-                    self.fdoffset = self.fdoffset.saturating_add_signed(whole as i64);
-                    self.fdoffset_frac = advanced - whole;
-                }
-
-                let decoded_was_none = decoded_field.is_none();
-                field = decoded_field;
-
-                if let Some(mut field_obj) = field.take() {
-                    if field_obj.valid {
-                        // Predecode populated the wow-analysis cache before
-                        // the burst refinement of the line locations, so it is
-                        // stale now. Drop it; the luma pass below recomputes
-                        // with the final ones and the chroma pass then reuses
-                        // that.
-                        field_obj.wow_analysis = None;
-                        let mut luma = downscale_raw_vec(
-                            &mut field_obj,
-                            &self.spec.sinc_lut,
-                            false,
-                            0.0,
-                            None,
-                        );
-                        if self.spec.rf_y_comb != 0.0 {
-                            luma = y_comb(&luma, field_obj.outlinelen, self.spec.rf_y_comb);
-                        }
-
-                        if self.spec.rf_export_raw_tbc {
-                            picture_luma = Some(LumaOutput::Raw(luma));
-                        } else {
-                            let mut ire0 = self.spec.sys_ire0;
-                            let mut hz_ire = self.spec.sys_hz_ire;
-                            let adjust = self.spec.rf_ire0_adjust;
-                            if luma.len() == field_obj.outlinecount * field_obj.outlinelen {
-                                let windows = &self.spec.ire0_adjust_windows;
-                                if adjust.backporch {
-                                    ire0 = picture_line_level(
-                                        &luma,
-                                        field_obj.outlinelen,
-                                        &windows.back_porch,
-                                    );
-                                    tracing::debug!(ire0, "calculated ire0");
-                                }
-                                if adjust.hsync {
-                                    // The sync tip sits vsync_ire below ire0, so
-                                    // its measured distance rescales hz_ire.
-                                    let hsync_level = picture_line_level(
-                                        &luma,
-                                        field_obj.outlinelen,
-                                        &windows.sync_tip,
-                                    );
-                                    hz_ire = (ire0 - hsync_level) / -self.spec.sys_vsync_ire;
-                                    tracing::debug!(hz_ire, "calculated hz_ire");
-                                    // A dropout or sync loss can put the same
-                                    // level in both windows.
-                                    if !hz_ire.is_finite() || hz_ire == 0.0 {
-                                        tracing::warn!(
-                                            ire0,
-                                            hsync_level,
-                                            "degenerate hz_ire from the hsync level, keeping the working one"
-                                        );
-                                        hz_ire = field_obj.levels.hz_ire;
-                                    }
-                                }
+                    match self.spec.field_order_action {
+                        FieldOrderAction::Duplicate => self.duplicate_prev_field = true,
+                        FieldOrderAction::Drop => self.duplicate_prev_field = false,
+                        FieldOrderAction::Detect => {
+                            if distance_from_previous_field > 1.1 {
+                                self.duplicate_prev_field = true;
+                            } else if distance_from_previous_field < 0.9 {
+                                self.duplicate_prev_field = false;
+                            } else {
+                                self.duplicate_prev_field = !self.duplicate_prev_field;
                             }
-                            picture_luma = Some(LumaOutput::Encoded(hz_to_output_array(
-                                &self.spec,
-                                &luma,
-                                ire0,
-                                hz_ire,
-                                field_obj.out_scale.unwrap(),
-                            )));
                         }
-                        self.metadata_field = Some(MetadataFieldState {
-                            out_scale: field_obj.out_scale.unwrap(),
-                            outlinecount: field_obj.outlinecount,
-                        });
-
-                        picture_chroma =
-                            decode_chroma(&mut field_obj, &self.spec, self.conversion_lo.as_mut());
-
-                        field_done = true;
+                        FieldOrderAction::None => {}
                     }
-                    field = Some(field_obj);
-                }
-                if decoded_was_none && decoded_offset.is_none() {
-                    field = None;
-                    break;
+                    // Every same-order outcome marks a skipped-field fault and
+                    // zeroes confidence; the branches differ only in the remedy.
+                    decode_faults |= 4;
+                    sync_conf = 0;
+                    if self.spec.field_order_action == FieldOrderAction::None {
+                        tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), inverting the detected field order to compensate");
+                        self.order_inverted = !self.order_inverted;
+                        is_first_field = !is_first_field;
+                    } else if self.duplicate_prev_field {
+                        duplicate = self.written_orders[usize::from(!is_first_field)];
+                        if duplicate {
+                            tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), duplicating the last field of the other order to compensate...");
+                        } else {
+                            tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), no field of the other order to duplicate, writing the field as it is");
+                        }
+                    } else {
+                        tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), dropping the last field to compensate...");
+                        write_field = false;
+                    }
                 }
             }
 
-            let Some(field_obj) = field else {
-                done = true;
-                continue;
+            let info = FieldInfoEntry {
+                is_first_field,
+                detected_first_field,
+                is_duplicate_field: false,
+                burst_start_line: field_obj.burst_start_line(),
+                sync_conf,
+                // Numbered when emitted.
+                seq_no: 0,
+                disk_loc: disk_loc as f32,
+                file_loc,
+                field_phase_id: 0,
+                // Measured on the picture when it is rendered.
+                vits_metrics: VitsMetrics {
+                    w_snr: None,
+                    b_psnr: None,
+                },
+                drop_outs: None,
+                decode_faults: (decode_faults != 0).then_some(decode_faults),
             };
 
-            let detected_first_field = field_obj.is_first_field.unwrap_or(false);
-            let file_loc = field_obj.output_start_sample().round() as u64;
-            // The output starts on a first field.
-            if self.output.len != 0 || detected_first_field {
-                // How many fields an invalid stretch lost is unknown, so the
-                // inversion established before it no longer holds.
-                if field_obj.prevfield.is_none() {
-                    self.order_inverted = false;
+            if write_field {
+                if duplicate {
+                    jobs.push(FieldJob::Duplicate {
+                        first_field: !is_first_field,
+                        seq_no: self.place(!is_first_field),
+                    });
                 }
-                let mut is_first_field = detected_first_field ^ self.order_inverted;
-                // A field of the other order written before this one.
-                let mut duplicate: Option<WriteableField> = None;
-                let mut sync_conf = sync_confidence_from_linelocs(&field_obj);
-                let disk_loc = roundfloat(file_loc as f64 / bytes_per_field as f64, 1);
-
-                let color_framed = color_framed(&self.spec, &field_obj);
-                let mut write_field = true;
-
-                // Dropout detection.
-                let mut drop_outs: Option<DropOuts> = None;
-                if self.spec.do_dod {
-                    let (dropout_lines, dropout_starts, dropout_ends) = detect_dropouts_rf(
-                        &self.spec,
-                        &field_obj,
-                        DOD_MERGE_THRESHOLD,
-                        DOD_MIN_LENGTH,
-                    );
-                    if !dropout_lines.is_empty() {
-                        drop_outs = Some(DropOuts {
-                            field_line: dropout_lines,
-                            startx: dropout_starts,
-                            endx: dropout_ends,
-                        });
-                    }
-                }
-
-                // Decode-fault bitmap.
-                let mut decode_faults = 0i64;
-                let vits_metrics = compute_vits_metrics(
-                    &self.spec,
-                    &field_obj,
-                    picture_luma.as_ref().expect("a valid field has its luma"),
-                );
-
-                // Interlaced video requires alternating fields. Handle cases where
-                // fields repeat (recording breaks, progressive content, etc.).
-                if self.output.last_written == Some(is_first_field) {
-                    let [previous, before_previous] = self.output.decoded;
-                    let previous = previous.expect("a written field was decoded");
-                    // The spacing of this and the previous decoded field's
-                    // first output lines, in fields.
-                    let distance_from_previous_field =
-                        (file_loc as f64 - previous.file_loc as f64) / bytes_per_field as f64;
-                    // Three consecutive fields detected with one order are
-                    // progressive material, written alternating.
-                    if previous.detected_first_field == detected_first_field
-                        && before_previous
-                            .is_some_and(|field| field.detected_first_field == detected_first_field)
-                        && inrange(distance_from_previous_field, 0.9, 1.1)
-                    {
-                        tracing::warn!("Detected progressive video content..., manually flipping the field order to compensate");
-                        decode_faults |= 1;
-                        sync_conf = 10;
-                        is_first_field = !is_first_field;
-                    } else {
-                        match self.spec.field_order_action {
-                            FieldOrderAction::Duplicate => self.duplicate_prev_field = true,
-                            FieldOrderAction::Drop => self.duplicate_prev_field = false,
-                            FieldOrderAction::Detect => {
-                                if distance_from_previous_field > 1.1 {
-                                    self.duplicate_prev_field = true;
-                                } else if distance_from_previous_field < 0.9 {
-                                    self.duplicate_prev_field = false;
-                                } else {
-                                    self.duplicate_prev_field = !self.duplicate_prev_field;
-                                }
-                            }
-                            FieldOrderAction::None => {}
-                        }
-                        // Every same-order outcome marks a skipped-field fault and
-                        // zeroes confidence; the branches differ only in the remedy.
-                        decode_faults |= 4;
-                        sync_conf = 0;
-                        if self.spec.field_order_action == FieldOrderAction::None {
-                            tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), inverting the detected field order to compensate");
-                            self.order_inverted = !self.order_inverted;
-                            is_first_field = !is_first_field;
-                        } else if self.duplicate_prev_field {
-                            duplicate = self.lastvalidfield[usize::from(!is_first_field)].clone();
-                            if duplicate.is_some() {
-                                tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), duplicating the last field of the other order to compensate...");
-                            } else {
-                                tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), no field of the other order to duplicate, writing the field as it is");
-                            }
-                        } else {
-                            tracing::warn!("Possibly skipped field (Two fields with same isFirstField in a row), dropping the last field to compensate...");
-                            write_field = false;
-                        }
-                    }
-                }
-
-                let info = FieldInfoEntry {
-                    is_first_field,
-                    detected_first_field,
-                    is_duplicate_field: false,
-                    burst_start_line: field_obj.burst_start_line(),
-                    sync_conf,
-                    // Numbered when emitted.
-                    seq_no: 0,
-                    disk_loc: disk_loc as f32,
-                    file_loc,
-                    field_phase_id: 0,
-                    vits_metrics,
-                    drop_outs,
-                    decode_faults: (decode_faults != 0).then_some(decode_faults),
-                };
-
-                if write_field {
-                    let dataset = WriteableField::new(
-                        info,
-                        picture_luma.take().expect("a valid field has its luma"),
-                        picture_chroma.take(),
-                        &field_obj,
-                        color_framed,
-                    );
-                    // Kept by written order: the duplicate written before a
-                    // repeated field is the latest field of the other order.
-                    self.lastvalidfield[usize::from(is_first_field)] = Some(dataset.clone());
-                    if let Some(mut other) = duplicate {
-                        other.info.is_duplicate_field = true;
-                        self.emit(&mut output, other);
-                    }
-                    self.emit(&mut output, dataset);
-                }
+                let seq_no = self.place(is_first_field);
+                jobs.push(FieldJob::Render(Box::new(FieldRender {
+                    field: field_obj,
+                    info,
+                    seq_no,
+                    color_framed,
+                })));
+            } else if self.spec.chroma_phase_continuous() {
+                jobs.push(FieldJob::Unwritten(Box::new(UnwrittenField(field_obj))));
             }
-            self.output.decoded(DecodedFieldOrder {
-                detected_first_field,
-                file_loc,
-            });
+        } else if self.spec.chroma_phase_continuous() {
+            jobs.push(FieldJob::Unwritten(Box::new(UnwrittenField(field_obj))));
         }
-
-        (self.fdoffset, output)
+        self.output.decoded(DecodedFieldOrder {
+            detected_first_field,
+            file_loc,
+        });
+        jobs
     }
 
-    /// Place `field` at the next position of the output sequence.
-    fn emit(&mut self, output: &mut Vec<WriteableField>, mut field: WriteableField) {
-        field.set_sequence_position(self.output.len + 1);
-        self.output.written(field.info.is_first_field);
-        output.push(field);
-    }
-
-    /// The ME-SECAM carrier servo's current estimate of the conversion LO
-    /// trim in Hz (the unquantized average of its recent rest carrier pair
-    /// measurements), or `None` without any. A calibration decode reads this
-    /// to seed the real decode.
-    pub fn secam_lo_trim(&self) -> Option<f64> {
-        self.conversion_lo
-            .as_ref()
-            .and_then(|lo| lo.servo_avg.window_mean())
+    /// Take the next position of the output sequence for a field of the
+    /// given order, returning its 1-based number.
+    fn place(&mut self, is_first_field: bool) -> usize {
+        self.written_orders[usize::from(is_first_field)] = true;
+        self.output.written(is_first_field);
+        self.output.len
     }
 
     pub fn metadata(&self) -> Option<DecoderMetadata> {
@@ -1659,5 +1657,368 @@ impl Decoder {
             active_video_start: to_sample(spec.sys_active_video_us[0]),
             active_video_end: to_sample(spec.sys_active_video_us[1]),
         })
+    }
+}
+
+/// Resolves rendered fields and duplicates, in output order, into the fields
+/// to write: a duplicate repeats the last field written of its order.
+#[derive(Default)]
+pub struct FieldSequencer {
+    /// The last field written of each order, indexed by `is_first_field`.
+    last_written: [Option<WriteableField>; 2],
+}
+
+impl FieldSequencer {
+    /// Take the next rendered field.
+    pub fn place(&mut self, field: WriteableField) -> WriteableField {
+        self.last_written[usize::from(field.info.is_first_field)] = Some(field.clone());
+        field
+    }
+
+    /// Take the next duplicate.
+    pub fn duplicate(&mut self, first_field: bool, seq_no: usize) -> WriteableField {
+        let mut field = self.last_written[usize::from(first_field)]
+            .clone()
+            .expect("a duplicate follows a written field of its order");
+        field.info.is_duplicate_field = true;
+        field.set_sequence_position(seq_no);
+        field
+    }
+}
+
+// Minimal state needed to progress a decode: the immutable spec, the running
+// input offset, and the speculative-predecode/field-ordering memory.
+pub struct Decoder {
+    spec: Arc<DecoderSpec>,
+    fdoffset: u64,
+    fdoffset_frac: f64,
+    inter_field_state: InterFieldState,
+    conversion_lo: Option<ConversionLoState>,
+    order: FieldOrder,
+    /// Resolves the jobs of [`Self::decode`] into fields.
+    sequencer: FieldSequencer,
+    /// The demodulated blocks. Consecutive fields' block ranges overlap, and
+    /// a block's demod depends only on its input samples, so the overlap is
+    /// demodulated once.
+    demod: Arc<DemodBlocks>,
+    pending_result: Option<DecodeFieldResult>,
+    has_pending: bool,
+}
+
+/// The input a field is located from.
+#[derive(Clone, Copy)]
+enum LocateInput<'a> {
+    /// A window of the input samples from absolute offset `start`, reaching
+    /// the end of input when `last` is set.
+    Window {
+        data: &'a [f32],
+        start: usize,
+        last: bool,
+    },
+    /// The shared blocks' input.
+    Shared,
+}
+
+/// What locating the next field came to.
+enum Located {
+    Field(LocatedField),
+    /// The window ends before the field's input; it resumes from the
+    /// returned offset.
+    Paused(u64),
+    /// The input ends before another field.
+    Ended,
+}
+
+impl Decoder {
+    pub fn new(spec: Arc<DecoderSpec>, fdoffset: u64) -> Self {
+        let demod = DemodBlocks::private(Arc::clone(&spec));
+        Self::with_demod_blocks(spec, fdoffset, demod)
+    }
+
+    /// A decoder taking its demodulated blocks from `blocks`, which other
+    /// threads fill ahead of it when they are [`DemodBlocks::shared`].
+    pub fn with_demod_blocks(spec: Arc<DecoderSpec>, fdoffset: u64, blocks: Arc<DemodBlocks>) -> Self {
+        let inter_field_state = InterFieldState::new(&spec);
+        let conversion_lo = spec
+            .chroma_phase_continuous()
+            .then(|| ConversionLoState::new(&spec));
+        Self {
+            order: FieldOrder::new(Arc::clone(&spec)),
+            demod: blocks,
+            spec,
+            fdoffset,
+            fdoffset_frac: 0.0,
+            inter_field_state,
+            conversion_lo,
+            sequencer: FieldSequencer::default(),
+            pending_result: None,
+            has_pending: false,
+        }
+    }
+
+    /// Decode as many fields as the window `data` allows. `data` is a window
+    /// of the input samples starting at absolute sample offset `data_start`;
+    /// `final_chunk` is set only when it reaches the true end of input.
+    /// Returns the absolute offset before which input is no longer needed
+    /// (so the caller can drop or skip past it) together with the fields
+    /// produced. When more input is needed mid-field, decoding pauses with
+    /// state intact so a later call with an extended window resumes it
+    /// bit-identically.
+    ///
+    /// The window must start at or before the first sample the decoder
+    /// reads: the offset the previous call returned, or for the first call
+    /// the one a call with an empty window reports.
+    pub fn decode(
+        &mut self,
+        data: &[f32],
+        data_start: u64,
+        final_chunk: bool,
+    ) -> (u64, Vec<WriteableField>) {
+        let (consumed, jobs) = self.decode_jobs(data, data_start, final_chunk);
+        let mut output = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let field = match job {
+                FieldJob::Render(render) => {
+                    let pending = render.render_picture(&self.spec);
+                    let carrier = self
+                        .conversion_lo
+                        .as_mut()
+                        .and_then(|lo| lo.advance(&self.spec, pending.carrier_step()));
+                    self.sequencer.place(pending.finish(&self.spec, carrier))
+                }
+                FieldJob::Duplicate { first_field, seq_no } => {
+                    self.sequencer.duplicate(first_field, seq_no)
+                }
+                FieldJob::Unwritten(field) => {
+                    let step = field.carrier_step(&self.spec);
+                    self.conversion_lo
+                        .as_mut()
+                        .expect("unwritten fields only under a conversion LO")
+                        .advance(&self.spec, step);
+                    continue;
+                }
+            };
+            output.push(field);
+        }
+        (consumed, output)
+    }
+
+    /// The serial half of [`Self::decode`]: locate, order and number the
+    /// fields the window allows, leaving their pictures to be rendered.
+    /// The jobs are in output order; [`FieldRender::render`] renders each
+    /// independently of the others and [`FieldSequencer`] resolves them into
+    /// the fields `decode` returns.
+    pub fn decode_jobs(
+        &mut self,
+        data: &[f32],
+        data_start: u64,
+        final_chunk: bool,
+    ) -> (u64, Vec<FieldJob>) {
+        let (consumed, located) = self.locate(data, data_start, final_chunk);
+        let jobs = located
+            .into_iter()
+            .flat_map(|field| {
+                let track_phase = self.order.track_phase();
+                self.order.order(field.measure(&self.spec, track_phase))
+            })
+            .collect();
+        (consumed, jobs)
+    }
+
+    /// The part of [`Self::decode_jobs`] each field's position depends on:
+    /// locate the fields the window allows, with the same window and return
+    /// value semantics as [`Self::decode`]. The fields are in input order;
+    /// [`LocatedField::measure`] measures each independently of the others
+    /// and [`FieldOrder::order`] makes them into jobs.
+    pub fn locate(
+        &mut self,
+        data: &[f32],
+        data_start: u64,
+        final_chunk: bool,
+    ) -> (u64, Vec<LocatedField>) {
+        let input = LocateInput::Window {
+            data,
+            start: data_start as usize,
+            last: final_chunk,
+        };
+        let mut output: Vec<LocatedField> = Vec::new();
+        loop {
+            match self.locate_field(input) {
+                Located::Field(field) => output.push(field),
+                Located::Paused(resume) => return (resume, output),
+                Located::Ended => return (self.fdoffset, output),
+            }
+        }
+    }
+
+    /// The next field of a decoder whose blocks are
+    /// [`DemodBlocks::shared`], waiting for its input; `None` once the input
+    /// ends before another field.
+    pub fn locate_next(&mut self) -> Option<LocatedField> {
+        assert!(
+            self.demod.is_shared(),
+            "only a decoder of shared blocks reads its own input"
+        );
+        match self.locate_field(LocateInput::Shared) {
+            Located::Field(field) => Some(field),
+            Located::Ended => None,
+            Located::Paused(_) => unreachable!("the shared input waits instead of pausing"),
+        }
+    }
+
+    /// Locate the next valid field from `input`.
+    fn locate_field(&mut self, input: LocateInput) -> Located {
+        let usable_blocksize = self.spec.usable_blocksize();
+        let shared = self.demod.is_shared();
+        let mut field: Option<DecodedField> = None;
+        let mut field_done = false;
+        while !field_done {
+            let (decoded_field, decoded_offset) = if !self.has_pending {
+                (None, Some(0.0))
+            } else if let Some(pending) = self.pending_result.take() {
+                (Some(pending.field), Some(pending.offset))
+            } else {
+                (None, None)
+            };
+
+            let follows_valid_field = decoded_field.as_ref().is_some_and(|field_obj| field_obj.valid);
+            let pending_frac = self.fdoffset_frac + decoded_offset.unwrap_or(0.0);
+            let scheduled_readloc_value = (self.fdoffset as i64 - BLOCKCUT as i64
+                + pending_frac.floor() as i64)
+                .max(0) as u64;
+            let field_blocks = self.field_blocks(scheduled_readloc_value);
+            let FieldBlocks {
+                begin: requested_begin,
+                end: requested_end,
+            } = field_blocks;
+
+            // The field needs blocks [requested_begin, requested_end), each a
+            // BLOCKSIZE window at absolute offset `b * usable_blocksize`. If a
+            // window does not cover all of them and more input may still
+            // arrive, pause here: hand the pending field back untouched and
+            // report `requested_begin`'s block as the earliest offset still
+            // needed. The blocks already in hand are not decoded now, as the
+            // resumed call decodes the whole set again. The shared input
+            // waits for its blocks instead.
+            if let LocateInput::Window { data, start, last } = input {
+                let needed_end = (requested_end - 1) * usable_blocksize + BLOCKSIZE;
+                if needed_end > start + data.len() && !last {
+                    if let Some(field) = decoded_field {
+                        self.pending_result = Some(DecodeFieldResult {
+                            field,
+                            offset: decoded_offset.unwrap_or(0.0),
+                        });
+                    }
+                    return Located::Paused((requested_begin * usable_blocksize) as u64);
+                }
+                assert!(
+                    start <= requested_begin * usable_blocksize,
+                    "the data window starts at sample {start}, past the first needed block at {}",
+                    requested_begin * usable_blocksize
+                );
+            }
+            self.demod.advance(requested_begin);
+            let gathered = shared.then(|| {
+                if !self.spec.rf_saved_levels {
+                    self.demod.predict(self.predicted_fields(scheduled_readloc_value));
+                }
+                self.demod.take_field(field_blocks)
+            }).flatten();
+            let (video, detected) = match gathered {
+                Some(gathered) => {
+                    let GatheredField { video, pulses } = *gathered;
+                    (Some(video), Some(pulses))
+                }
+                None => (self.gather_blocks(input, field_blocks), None),
+            };
+            self.pending_result = video.map(|video| {
+                let rawdecode = FieldData {
+                    startloc: (requested_begin * usable_blocksize) as u64,
+                    input_len: video.len(),
+                    video,
+                };
+                predecode_field_from_rawdecode(
+                    rawdecode,
+                    &self.spec,
+                    follows_valid_field,
+                    &mut self.inter_field_state,
+                    scheduled_readloc_value,
+                    detected,
+                )
+            });
+            self.has_pending = true;
+
+            if decoded_field.is_some() {
+                let advanced = self.fdoffset_frac + decoded_offset.unwrap_or(0.0);
+                let whole = advanced.floor();
+                self.fdoffset = self.fdoffset.saturating_add_signed(whole as i64);
+                self.fdoffset_frac = advanced - whole;
+            }
+
+            let decoded_was_none = decoded_field.is_none();
+            field = decoded_field;
+
+            if field.as_ref().is_some_and(|field_obj| field_obj.valid) {
+                field_done = true;
+            }
+            if decoded_was_none && decoded_offset.is_none() {
+                field = None;
+                break;
+            }
+        }
+
+        match field {
+            Some(field) => Located::Field(LocatedField(field)),
+            None => Located::Ended,
+        }
+    }
+
+    /// The blocks a field read from input sample `readloc` needs.
+    fn field_blocks(&self, readloc: u64) -> FieldBlocks {
+        FieldBlocks::at(&self.spec, readloc)
+    }
+
+    /// The blocks of the fields expected after the one read from `readloc`,
+    /// for a field advancing its nominal length give or take a margin.
+    fn predicted_fields(&self, readloc: u64) -> Vec<FieldBlocks> {
+        let field_len = self.spec.bytes_per_field();
+        let margin = PREDICTION_MARGIN_LINES * self.spec.linelen() as u64;
+        let mut fields: Vec<FieldBlocks> = (1..=PREDICTED_FIELDS as u64)
+            .flat_map(|ahead| {
+                let expected = readloc + ahead * field_len;
+                [expected.saturating_sub(ahead * margin), expected + ahead * margin]
+            })
+            .map(|readloc| self.field_blocks(readloc))
+            .collect();
+        fields.dedup();
+        fields
+    }
+
+    /// The field's channels from its blocks, or `None` when the input ends
+    /// short of them: only a whole `BLOCKSIZE` window is demodulated.
+    fn gather_blocks(&mut self, input: LocateInput, field: FieldBlocks) -> Option<FieldVideo> {
+        let LocateInput::Window { data, start: data_start, .. } = input else {
+            return self.demod.take_shared(field);
+        };
+        let usable_blocksize = self.spec.usable_blocksize();
+        self.demod.take(field, |block| {
+            let start = block * usable_blocksize - data_start;
+            data.get(start..start + BLOCKSIZE)
+        })
+    }
+
+    /// The ME-SECAM carrier servo's current estimate of the conversion LO
+    /// trim in Hz (the unquantized average of its recent rest carrier pair
+    /// measurements), or `None` without any. A calibration decode reads this
+    /// to seed the real decode.
+    pub fn secam_lo_trim(&self) -> Option<f64> {
+        self.conversion_lo
+            .as_ref()
+            .and_then(|lo| lo.servo_avg.window_mean())
+    }
+
+    /// See [`FieldOrder::metadata`].
+    pub fn metadata(&self) -> Option<DecoderMetadata> {
+        self.order.metadata()
     }
 }

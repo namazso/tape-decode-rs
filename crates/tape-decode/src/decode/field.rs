@@ -1,4 +1,4 @@
-use super::sync::{refine_levels_from_vsync, try_get_pulses, PulseType, ValidPulseSample};
+use super::sync::{refine_levels_from_vsync, try_get_pulses, PulseType, SyncPulses, ValidPulseSample};
 use super::*;
 
 /// Measures the burst kept at output sample `burst_start` of the field
@@ -424,20 +424,119 @@ fn get_phase_sequence(
     (chroma_rotation_index, phase_sequence)
 }
 
-/// Locks the heterodyne to the field's bursts starting from the chroma
-/// track phase `start_index`, checking that index against the burst phase
-/// steps between lines. Returns the index the next field starts from and the
-/// lock.
-fn get_phase_rotation_sequence(
+/// Burst phase steps between lines beyond which the chroma track is taken
+/// to have switched, in degrees.
+const TRACK_CHANGE_THRESHOLD: f32 = 90.0;
+
+/// A field's bursts measured for locking the heterodyne to them, before the
+/// field before it settles the chroma track phase they start from.
+pub(super) struct BurstMeasurements {
+    /// The field's burst channel on the output grid.
+    chroma: Vec<f32>,
+    /// The phase sequences measured so far by starting index, each with the
+    /// index the next field starts from. Without chroma rotation the index
+    /// only passes through, and the one sequence sits at index 0.
+    sequences: [Option<(i64, Vec<PhaseSequenceEntry>)>; 2],
+}
+
+impl BurstMeasurements {
+    fn slot(spec: &DecoderSpec, start_index: i64) -> usize {
+        if spec.decoder_chroma_rotation.is_some() {
+            start_index as usize
+        } else {
+            0
+        }
+    }
+
+    /// Measure the phase sequence from `start_index` unless it is.
+    fn measure(&mut self, field: &DecodedField, spec: &DecoderSpec, start_index: i64) {
+        let slot = &mut self.sequences[Self::slot(spec, start_index)];
+        if slot.is_none() {
+            *slot = Some(get_phase_sequence(
+                spec,
+                field,
+                &self.chroma,
+                field.heterodyne(spec),
+                start_index,
+                spec.burst_area,
+                TRACK_CHANGE_THRESHOLD,
+            ));
+        }
+    }
+
+    /// The measured phase sequence from `start_index` and the index the next
+    /// field starts from.
+    fn sequence(&self, spec: &DecoderSpec, start_index: i64) -> (i64, &[PhaseSequenceEntry]) {
+        let (next_index, sequence) = self.sequences[Self::slot(spec, start_index)]
+            .as_ref()
+            .expect("the sequence is measured");
+        let next_index = if spec.decoder_chroma_rotation.is_some() {
+            *next_index
+        } else {
+            start_index
+        };
+        (next_index, sequence)
+    }
+}
+
+/// The chroma track phase a field is expected to start from, `fields_after`
+/// fields after one that started the next field from `next_index`: the heads
+/// alternate from field to field.
+pub fn expected_track_phase(next_index: i64, fields_after: usize) -> i64 {
+    (next_index + fields_after as i64).rem_euclid(2)
+}
+
+/// Measure the field's bursts for locking the heterodyne to them (see
+/// [`lock_bursts`]) from the hsync-refined line locations, with the phase
+/// sequence from the chroma track phase `expected_index`. Depends on this
+/// field alone. `None` for a field without written chroma or line locations.
+pub(super) fn measure_bursts(
+    field: &mut DecodedField,
     spec: &DecoderSpec,
-    field: &DecodedField,
-    chroma: &[f32],
-    chroma_heterodyne: &[Vec<f32>],
+    expected_index: i64,
+) -> Option<BurstMeasurements> {
+    if !field.valid || !spec.rf_write_chroma {
+        return None;
+    }
+    let (burst_start, burst_end) = spec.burst_area;
+    let chroma = if spec.chroma_afc_enabled() {
+        // The carrier is measured over the whole field's chroma and the
+        // field's heterodyne generated at it.
+        let chroma = downscale_raw_vec(field, &spec.sinc_lut, true, 0.0, None);
+        let carrier = chroma_afc_carrier(spec, &chroma);
+        field.chroma_carrier = carrier;
+        field.chroma_heterodyne = Some(color_under_heterodyne(spec, carrier));
+        chroma
+    } else {
+        // The burst lock reads each line only as far past the burst as the
+        // burst sits from the line start (see `get_upconverted_burst`).
+        downscale_raw_vec(
+            field,
+            &spec.sinc_lut,
+            true,
+            0.0,
+            Some(burst_start + burst_end),
+        )
+    };
+    let mut measurements = BurstMeasurements {
+        chroma,
+        sequences: [None, None],
+    };
+    measurements.measure(field, spec, expected_index);
+    Some(measurements)
+}
+
+/// Lock the heterodyne to the field's measured bursts starting from the
+/// chroma track phase `start_index`, checking that index against the burst
+/// phase steps between lines, then refine the line locations from the
+/// bursts. Returns the index the next field starts from.
+pub(super) fn lock_bursts(
+    field: &mut DecodedField,
+    spec: &DecoderSpec,
+    measurements: &mut BurstMeasurements,
     start_index: i64,
-    burst_area: (usize, usize),
     prev_burst_start_line: i64,
-) -> (i64, BurstLock) {
-    const TRACK_CHANGE_THRESHOLD: f32 = 90.0;
+) -> i64 {
     const BURST_CHECK_SKIP_LINES: isize = 16;
     // Field-average burst magnitude below which the color killer blanks the
     // field. Set on the 16-bit sample scale, which the reader normalizes by
@@ -447,15 +546,8 @@ fn get_phase_rotation_sequence(
     let end = field.output_lines().end;
     let chroma_rotation = spec.decoder_chroma_rotation.map(|v| (v[0], v[1]));
     let is_ntsc = spec.color_system == ColorSystem::Ntsc;
-    let (mut next_index, mut phase_sequence) = get_phase_sequence(
-        spec,
-        field,
-        chroma,
-        chroma_heterodyne,
-        start_index,
-        burst_area,
-        TRACK_CHANGE_THRESHOLD,
-    );
+    measurements.measure(field, spec, start_index);
+    let (mut next_index, mut phase_sequence) = measurements.sequence(spec, start_index);
 
     let burst_check_start = BURST_CHECK_SKIP_LINES;
     let burst_check_end = end as isize - BURST_CHECK_SKIP_LINES;
@@ -485,15 +577,9 @@ fn get_phase_rotation_sequence(
     };
 
     if flip_track_phase {
-        (next_index, phase_sequence) = get_phase_sequence(
-            spec,
-            field,
-            chroma,
-            chroma_heterodyne,
-            next_index,
-            burst_area,
-            TRACK_CHANGE_THRESHOLD,
-        );
+        let flipped = next_index;
+        measurements.measure(field, spec, flipped);
+        (next_index, phase_sequence) = measurements.sequence(spec, flipped);
     }
 
     // The color killer state, from the lines clear of the vertical interval.
@@ -529,13 +615,14 @@ fn get_phase_rotation_sequence(
         burst_start_line = -1;
     }
 
-    (
-        next_index,
-        BurstLock {
-            phase_sequence,
-            burst_start_line,
-        },
-    )
+    field.burst_lock = Some(BurstLock {
+        phase_sequence: phase_sequence.to_vec(),
+        burst_start_line,
+    });
+    if let Some(refined) = burst_refined_linelocs(field, spec) {
+        field.linelocs = Some(refined);
+    }
+    next_index
 }
 
 /// Half the window of the burst phase trend, in lines: wide enough to
@@ -556,11 +643,11 @@ const TREND_HALF_WINDOW: usize = 16;
 fn burst_phase_trend(reliable: &[(usize, f32)], stride: usize, at: usize) -> f64 {
     let line = reliable[at].0;
     let near = |other: usize| other.abs_diff(line) <= TREND_HALF_WINDOW;
+    // The bursts ascend by line, so the near ones are a run of them.
+    let window = reliable.partition_point(|&(other, _)| other + TREND_HALF_WINDOW < line)
+        ..reliable.partition_point(|&(other, _)| other <= line + TREND_HALF_WINDOW);
     let (mut cos, mut sin) = (0.0f64, 0.0f64);
-    for (index, &(first, phase)) in reliable.iter().enumerate() {
-        if !near(first) {
-            continue;
-        }
+    for (index, &(first, phase)) in reliable.iter().enumerate().take(window.end).skip(window.start) {
         let successor = reliable[index + 1..]
             .iter()
             .find(|&&(next, _)| next >= first + stride);
@@ -576,9 +663,9 @@ fn burst_phase_trend(reliable: &[(usize, f32)], stride: usize, at: usize) -> f64
     let slope = sin.atan2(cos).to_degrees() / stride as f64;
 
     let (mut cos, mut sin) = (0.0f64, 0.0f64);
-    for &(other, phase) in reliable
+    for &(other, phase) in reliable[window]
         .iter()
-        .filter(|&&(other, _)| near(other) && other % stride == line % stride)
+        .filter(|&&(other, _)| other % stride == line % stride)
     {
         let carried = f64::from(phase) + slope * (line as f64 - other as f64);
         let (carried_sin, carried_cos) = carried.to_radians().sin_cos();
@@ -702,49 +789,6 @@ fn burst_refined_linelocs(field: &DecodedField, spec: &DecoderSpec) -> Option<Ve
     Some(linelocs)
 }
 
-fn apply_burst_lock(
-    field: &mut DecodedField,
-    spec: &DecoderSpec,
-    inter_field_state: &mut InterFieldState,
-) {
-    let prev_burst_start_line = field
-        .prevfield
-        .as_ref()
-        .map_or(0, |prev| prev.burst_start_line);
-
-    let (burst_start, burst_end) = spec.burst_area;
-    let chroma = if spec.chroma_afc_enabled() {
-        // The carrier is measured over the whole field's chroma and the
-        // field's heterodyne generated at it.
-        let chroma = downscale_raw_vec(field, &spec.sinc_lut, true, 0.0, None);
-        let carrier = chroma_afc_carrier(spec, &chroma);
-        field.chroma_carrier = carrier;
-        field.chroma_heterodyne = Some(color_under_heterodyne(spec, carrier));
-        chroma
-    } else {
-        // The burst lock reads each line only as far past the burst as the
-        // burst sits from the line start (see `get_upconverted_burst`).
-        downscale_raw_vec(
-            field,
-            &spec.sinc_lut,
-            true,
-            0.0,
-            Some(burst_start + burst_end),
-        )
-    };
-    let (next_track_phase, burst_lock) = get_phase_rotation_sequence(
-        spec,
-        field,
-        &chroma,
-        field.heterodyne(spec),
-        inter_field_state.track_phase,
-        (burst_start, burst_end),
-        prev_burst_start_line,
-    );
-    inter_field_state.track_phase = next_track_phase;
-    field.burst_lock = Some(burst_lock);
-}
-
 /// Where the next field is read from.
 enum NextField {
     /// A position in this field's buffer.
@@ -756,9 +800,10 @@ enum NextField {
 pub(crate) fn predecode_field_from_rawdecode(
     rawdecode: FieldData,
     spec: &DecoderSpec,
-    scheduled_prevfield: Option<PrevFieldState>,
+    follows_valid_field: bool,
     inter_field_state: &mut InterFieldState,
     scheduled_readloc: u64,
+    mut detected: Option<SyncPulses>,
 ) -> DecodeFieldResult {
     // Build and classify the next DecodedField from coalesced block data. This is
     // the sync/line-location half of the speculative predecode step; output/TBC
@@ -766,7 +811,7 @@ pub(crate) fn predecode_field_from_rawdecode(
     let readloc = rawdecode.startloc;
     let mut pending_field = DecodedField {
         data: rawdecode,
-        prevfield: scheduled_prevfield,
+        follows_valid_field,
         readloc,
         inlinelen: spec.linelen() as f64,
         outlinelen: spec.sys_outlinelen,
@@ -789,11 +834,17 @@ pub(crate) fn predecode_field_from_rawdecode(
         wow_analysis: None,
     };
     let do_level_detect = !spec.rf_saved_levels || inter_field_state.compute_linelocs_issues;
-    let mut res = try_get_pulses(&mut pending_field, spec, inter_field_state, do_level_detect);
+    let mut res = try_get_pulses(
+        &mut pending_field,
+        spec,
+        inter_field_state,
+        do_level_detect,
+        if do_level_detect { detected.take() } else { None },
+    );
     let needs_level_retry = res.as_ref().is_none_or(|res| res.first_hsync.is_none());
     if needs_level_retry && !do_level_detect {
         tracing::debug!("Search for pulses failed, re-checking levels");
-        res = try_get_pulses(&mut pending_field, spec, inter_field_state, true);
+        res = try_get_pulses(&mut pending_field, spec, inter_field_state, true, detected);
     }
 
     let next_field = if let Some(res) = res.as_ref() {
@@ -820,7 +871,7 @@ pub(crate) fn predecode_field_from_rawdecode(
             let input_len = pending_field.data.input_len as f64;
             let lastline = (input_len - line0loc) / res.meanlinelen - 1.0;
             if lastline < proclines as f64 {
-                if pending_field.prevfield.is_some() {
+                if pending_field.follows_valid_field {
                     tracing::info!(lastline, proclines, meanlinelen = res.meanlinelen, line0loc);
                     tracing::info!(
                         "Did not find the expected number of lines (lastline < proclines) , skipping a tiny bit"
@@ -843,7 +894,7 @@ pub(crate) fn predecode_field_from_rawdecode(
                 let mut levels = res.levels;
                 if !spec.rf_saved_levels {
                     let (sync_level, blank_level) = refine_levels_from_vsync(
-                        &pending_field.data.video.demod,
+                        pending_field.data.video.demod(),
                         line0loc,
                         res.meanlinelen,
                         res.sync_level,
@@ -864,7 +915,7 @@ pub(crate) fn predecode_field_from_rawdecode(
                     refine_linelocs_hsync(
                         spec,
                         &linelocs_vec,
-                        &pending_field.data.video.demod_05,
+                        pending_field.data.video.demod_05(),
                         &mut linebad_vec,
                         normal_hsync_length,
                         levels,
@@ -892,22 +943,6 @@ pub(crate) fn predecode_field_from_rawdecode(
                 inter_field_state.levels = levels;
 
                 pending_field.linelocs = Some(linelocs2_vec);
-                if spec.rf_write_chroma {
-                    apply_burst_lock(&mut pending_field, spec, inter_field_state);
-                    if let Some(refined) = burst_refined_linelocs(&pending_field, spec) {
-                        pending_field.linelocs = Some(refined);
-                    }
-                }
-                if is_525 {
-                    // Subcarrier phase offset that puts the downscaled image on
-                    // the I/Q colour axes (calibrated for ~147 degrees of output
-                    // burst phase).
-                    let fsc_phase_deg = 117.25;
-                    let shift = -((fsc_phase_deg / 360.0) / spec.sys_fsc_mhz * spec.freq);
-                    for value in pending_field.linelocs.iter_mut().flatten() {
-                        *value += shift;
-                    }
-                }
                 NextField::At(nextfield)
             }
         } else {
@@ -929,5 +964,19 @@ pub(crate) fn predecode_field_from_rawdecode(
     DecodeFieldResult {
         field: pending_field,
         offset,
+    }
+}
+
+/// Move a 525-line field's line locations by the subcarrier phase offset
+/// that puts the downscaled image on the I/Q colour axes (calibrated for
+/// ~147 degrees of output burst phase), once its bursts are locked.
+pub(super) fn shift_to_iq_axes(field: &mut DecodedField, spec: &DecoderSpec) {
+    if spec.sys_frame_lines != LineSystem::Line525 {
+        return;
+    }
+    let fsc_phase_deg = 117.25;
+    let shift = -((fsc_phase_deg / 360.0) / spec.sys_fsc_mhz * spec.freq);
+    for value in field.linelocs.iter_mut().flatten() {
+        *value += shift;
     }
 }

@@ -22,6 +22,10 @@ mod unix {
         Ok(unsafe { File::from_raw_fd(new_fd) })
     }
 
+    pub(super) fn is_regular_file(file: &File) -> bool {
+        file.metadata().is_ok_and(|metadata| metadata.is_file())
+    }
+
     pub(super) fn default_sigpipe() {
         // SAFETY: a signal disposition set before any other thread exists.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
@@ -76,6 +80,13 @@ mod windows {
         Ok(unsafe { File::from_raw_handle(duplicated as RawHandle) })
     }
 
+    pub(super) fn is_regular_file(file: &File) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+
+        // A pipe's metadata reads as a regular file; its type does not.
+        unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+    }
+
     pub(super) fn default_sigpipe() {}
 }
 
@@ -84,6 +95,12 @@ use windows as imp;
 
 pub fn stdin_file() -> io::Result<File> {
     imp::dup_as_file(stdin())
+}
+
+/// Whether `file` is a regular file on disk, which seeks, rather than a pipe
+/// or a device.
+pub fn is_regular_file(file: &File) -> bool {
+    imp::is_regular_file(file)
 }
 
 pub fn stdout_file() -> io::Result<File> {
