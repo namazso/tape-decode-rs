@@ -32,7 +32,6 @@ enum CliFieldOrderAction {
     Duplicate,
     Drop,
     None,
-    /// Expect repeated sync parity and keep every valid field in capture order.
     Progressive,
 }
 

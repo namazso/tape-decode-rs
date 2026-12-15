@@ -473,7 +473,7 @@ enum WorkerMsg {
     Done(Result<Option<DecoderMetadata>>),
 }
 
-/// Decode forward from `start_offset` to end-of-input, sending each field over
+/// Decode forward to end-of-input, sending each field over
 /// `tx`. Input comes from the shared `tape`, read once and only forward, so this
 /// works on non-seekable inputs. `start_needed` is the first sample the decoder
 /// reads (see [`first_needed_offset`]); feeding the window from there reproduces
@@ -482,13 +482,12 @@ enum WorkerMsg {
 fn decode_segment(
     spec: &Arc<DecoderSpec>,
     tape: &Tape,
-    start_offset: u64,
+    mut decoder: Decoder,
     start_needed: u64,
     tx: &SyncSender<WorkerMsg>,
     stop: &AtomicBool,
     consumed_pos: &AtomicU64,
 ) -> Result<Option<DecoderMetadata>> {
-    let mut decoder = Decoder::new(Arc::clone(spec), start_offset);
     let chunk = spec.readlen() + 4 * BLOCKSIZE;
     let mut window: Vec<f32> = Vec::new();
     let mut read_buffer = vec![0.0f32; chunk];
@@ -579,7 +578,7 @@ impl Worker {
     fn spawn(
         spec: &Arc<DecoderSpec>,
         tape: &Arc<Tape>,
-        start_offset: u64,
+        decoder: Decoder,
         start_needed: u64,
         capacity: usize,
     ) -> Self {
@@ -596,7 +595,7 @@ impl Worker {
             let outcome = decode_segment(
                 &spec,
                 &tape,
-                start_offset,
+                decoder,
                 start_needed,
                 &tx,
                 &worker_stop,
@@ -725,6 +724,7 @@ struct MtOrchestrator<'a> {
     capacity: usize,
     /// Active workers keyed by segment index.
     pool: HashMap<u64, Worker>,
+    progressive_parity: Option<bool>,
     /// Lowest segment index not yet assigned to a worker.
     next_unassigned: u64,
     /// The first sample `next_unassigned`'s worker will read (see
@@ -787,13 +787,21 @@ impl<'a> MtOrchestrator<'a> {
             {
                 break;
             }
-            let worker = Worker::spawn(
+            let mut decoder = Decoder::new(Arc::clone(&self.spec), self.seg_start(seg));
+            if let Some(first) = self.progressive_parity {
+                decoder.seed_progressive_parity(first);
+            }
+            let mut worker = Worker::spawn(
                 &self.spec,
                 &self.tape,
-                self.seg_start(seg),
+                decoder,
                 self.next_unassigned_needed,
                 self.capacity,
             );
+            // Ambiguous vertical intervals can lock independent workers a line apart.
+            if seg == 0 && self.spec.is_progressive() {
+                self.progressive_parity = worker.peek().map(WriteableField::stitch_parity);
+            }
             self.pool.insert(seg, worker);
             self.next_unassigned += 1;
             self.next_unassigned_needed =
@@ -1050,6 +1058,7 @@ pub fn decode_all_mt(
         spf,
         capacity,
         pool: HashMap::new(),
+        progressive_parity: None,
         next_unassigned: 0,
         next_unassigned_needed,
         committed: 0,

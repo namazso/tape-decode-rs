@@ -1229,6 +1229,13 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// Carry the repeated input parity into a new progressive segment.
+    pub fn seed_progressive_parity(&mut self, first: bool) {
+        if self.spec.is_progressive() {
+            self.inter_field_state.prev_first_field = i64::from(first);
+        }
+    }
+
     pub fn new(spec: Arc<DecoderSpec>, fdoffset: u64) -> Self {
         let inter_field_state = InterFieldState::new(&spec);
         let conversion_lo = spec
