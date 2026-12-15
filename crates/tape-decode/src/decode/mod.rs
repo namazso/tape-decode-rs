@@ -1231,9 +1231,8 @@ pub struct Decoder {
 impl Decoder {
     /// Carry the repeated input parity into a new progressive segment.
     pub fn seed_progressive_parity(&mut self, first: bool) {
-        if self.spec.is_progressive() {
-            self.inter_field_state.prev_first_field = i64::from(first);
-        }
+        debug_assert!(self.spec.is_progressive());
+        self.inter_field_state.prev_first_field = i64::from(first);
     }
 
     pub fn new(spec: Arc<DecoderSpec>, fdoffset: u64) -> Self {
@@ -1478,8 +1477,8 @@ impl Decoder {
 
             let detected_first_field = field_obj.is_first_field.unwrap_or(false);
             let file_loc = field_obj.output_start_sample().round() as u64;
-            // The output starts on a first field.
-            let progressive = self.spec.field_order_action == FieldOrderAction::Progressive;
+            // Interlaced output starts on a first field; progressive output on any valid field.
+            let progressive = self.spec.is_progressive();
             if progressive || self.output.len != 0 || detected_first_field {
                 // How many fields an invalid stretch lost is unknown, so the
                 // inversion established before it no longer holds.

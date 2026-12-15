@@ -1439,7 +1439,7 @@ fn try_get_pulses_core(
     let frame_lines = spec.sys_frame_lines.line_count() as i64;
     let field_lines = (spec.sys_field_lines[0], spec.sys_field_lines[1]);
     let is_ntsc = spec.sys_frame_lines == LineSystem::Line525;
-    let progressive = spec.field_order_action == FieldOrderAction::Progressive;
+    let progressive = spec.is_progressive();
 
     let to_inpx = |us: f64| usectoinpx(spec, us);
 
