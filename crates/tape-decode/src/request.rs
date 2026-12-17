@@ -15,6 +15,8 @@ pub enum FieldOrderAction {
     Duplicate,
     Drop,
     None,
+    /// Expect repeated sync parity and keep every valid field.
+    Progressive,
 }
 
 #[derive(Clone, Debug, Deserialize)]

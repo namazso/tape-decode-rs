@@ -210,6 +210,10 @@ pub struct DecoderSpec {
 }
 
 impl DecoderSpec {
+    pub fn is_progressive(&self) -> bool {
+        self.field_order_action == FieldOrderAction::Progressive
+    }
+
     pub fn new(request: &DecodeRequest) -> Result<Self> {
         let sys_params = &request.decode_profile.sys_params;
         let decoder_params = &request.decode_profile.decoder_params;

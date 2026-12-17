@@ -32,6 +32,7 @@ enum CliFieldOrderAction {
     Duplicate,
     Drop,
     None,
+    Progressive,
 }
 
 impl From<CliFieldOrderAction> for FieldOrderAction {
@@ -41,6 +42,7 @@ impl From<CliFieldOrderAction> for FieldOrderAction {
             CliFieldOrderAction::Duplicate => FieldOrderAction::Duplicate,
             CliFieldOrderAction::Drop => FieldOrderAction::Drop,
             CliFieldOrderAction::None => FieldOrderAction::None,
+            CliFieldOrderAction::Progressive => FieldOrderAction::Progressive,
         }
     }
 }

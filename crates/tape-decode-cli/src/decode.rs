@@ -169,7 +169,7 @@ fn fields_match(
     mt: &MtParams,
     compare_chroma: bool,
 ) -> bool {
-    if a.info.is_first_field != b.info.is_first_field {
+    if a.stitch_parity() != b.stitch_parity() {
         return false;
     }
     if a.info.sync_conf != b.info.sync_conf {
@@ -468,27 +468,31 @@ enum WorkerMsg {
     /// Sent once, as soon as the decoder has locked on far enough to report it, so
     /// the orchestrator can write metadata into the JSON while decoding continues.
     Meta(DecoderMetadata),
+    /// Sent once, in order with the fields, when the decoder's input passes the
+    /// `passed_at` position it was spawned with.
+    Passed,
     /// Sent once on natural end-of-input: the decoder's final metadata, or an
     /// error if the decode failed. Stopped workers send nothing.
     Done(Result<Option<DecoderMetadata>>),
 }
 
-/// Decode forward from `start_offset` to end-of-input, sending each field over
+/// Decode forward to end-of-input, sending each field over
 /// `tx`. Input comes from the shared `tape`, read once and only forward, so this
 /// works on non-seekable inputs. `start_needed` is the first sample the decoder
 /// reads (see [`first_needed_offset`]); feeding the window from there reproduces
 /// the single-threaded byte stream without touching earlier input. Returns the
 /// final metadata; `Ok(None)` if asked to stop early.
+#[allow(clippy::too_many_arguments)]
 fn decode_segment(
     spec: &Arc<DecoderSpec>,
     tape: &Tape,
-    start_offset: u64,
+    mut decoder: Decoder,
     start_needed: u64,
+    mut passed_at: Option<u64>,
     tx: &SyncSender<WorkerMsg>,
     stop: &AtomicBool,
     consumed_pos: &AtomicU64,
 ) -> Result<Option<DecoderMetadata>> {
-    let mut decoder = Decoder::new(Arc::clone(spec), start_offset);
     let chunk = spec.readlen() + 4 * BLOCKSIZE;
     let mut window: Vec<f32> = Vec::new();
     let mut read_buffer = vec![0.0f32; chunk];
@@ -537,6 +541,12 @@ fn decode_segment(
         // Publish how far this decoder has advanced; the tape drops the input
         // before the slowest live decoder's progress.
         consumed_pos.store(base, Ordering::Relaxed);
+        if passed_at.is_some_and(|position| base >= position) {
+            passed_at = None;
+            if tx.send(WorkerMsg::Passed).is_err() {
+                return Ok(None);
+            }
+        }
     }
 
     Ok(decoder.metadata())
@@ -561,6 +571,8 @@ struct Worker {
     buf: VecDeque<WriteableField>,
     finished: bool,
     produced_any: bool,
+    /// The worker has sent [`WorkerMsg::Passed`].
+    passed: bool,
     outcome: Option<Result<Option<DecoderMetadata>>>,
     /// This worker's decoder metadata, once it has reported it (see
     /// [`WorkerMsg::Meta`]); used to keep the JSON sidecar's metadata populated.
@@ -579,8 +591,9 @@ impl Worker {
     fn spawn(
         spec: &Arc<DecoderSpec>,
         tape: &Arc<Tape>,
-        start_offset: u64,
+        decoder: Decoder,
         start_needed: u64,
+        passed_at: Option<u64>,
         capacity: usize,
     ) -> Self {
         let (tx, rx) = sync_channel(capacity);
@@ -596,8 +609,9 @@ impl Worker {
             let outcome = decode_segment(
                 &spec,
                 &tape,
-                start_offset,
+                decoder,
                 start_needed,
+                passed_at,
                 &tx,
                 &worker_stop,
                 &worker_consumed,
@@ -614,6 +628,7 @@ impl Worker {
             buf: VecDeque::new(),
             finished: false,
             produced_any: false,
+            passed: false,
             outcome: None,
             metadata: None,
             consumed,
@@ -622,12 +637,13 @@ impl Worker {
     }
 
     /// Ensure at least one field is buffered, blocking on the worker if needed.
-    /// Returns false once the worker has finished with nothing more to give.
-    fn fill(&mut self) -> bool {
+    /// Returns false once the worker has finished with nothing more to give,
+    /// or, with `until_passed`, once it has passed its `passed_at` position.
+    fn fill(&mut self, until_passed: bool) -> bool {
         if !self.buf.is_empty() {
             return true;
         }
-        if self.finished {
+        if self.finished || (until_passed && self.passed) {
             return false;
         }
         loop {
@@ -641,6 +657,12 @@ impl Worker {
                 // field this call promised to buffer.
                 Ok(WorkerMsg::Meta(metadata)) => {
                     self.metadata = Some(metadata);
+                }
+                Ok(WorkerMsg::Passed) => {
+                    self.passed = true;
+                    if until_passed {
+                        return false;
+                    }
                 }
                 Ok(WorkerMsg::Done(result)) => {
                     self.outcome = Some(result);
@@ -666,7 +688,16 @@ impl Worker {
     }
 
     fn peek(&mut self) -> Option<&WriteableField> {
-        if self.fill() {
+        if self.fill(false) {
+            self.buf.front()
+        } else {
+            None
+        }
+    }
+
+    /// The first field, if it comes before the worker passes `passed_at`.
+    fn peek_before_passed(&mut self) -> Option<&WriteableField> {
+        if self.fill(true) {
             self.buf.front()
         } else {
             None
@@ -674,7 +705,7 @@ impl Worker {
     }
 
     fn pop(&mut self) -> Option<WriteableField> {
-        if self.fill() {
+        if self.fill(false) {
             self.buf.pop_front()
         } else {
             None
@@ -725,6 +756,7 @@ struct MtOrchestrator<'a> {
     capacity: usize,
     /// Active workers keyed by segment index.
     pool: HashMap<u64, Worker>,
+    progressive_parity: Option<bool>,
     /// Lowest segment index not yet assigned to a worker.
     next_unassigned: u64,
     /// The first sample `next_unassigned`'s worker will read (see
@@ -787,17 +819,34 @@ impl<'a> MtOrchestrator<'a> {
             {
                 break;
             }
-            let worker = Worker::spawn(
-                &self.spec,
-                &self.tape,
-                self.seg_start(seg),
-                self.next_unassigned_needed,
-                self.capacity,
-            );
-            self.pool.insert(seg, worker);
+            let mut decoder = Decoder::new(Arc::clone(&self.spec), self.seg_start(seg));
+            if let Some(first) = self.progressive_parity {
+                decoder.seed_progressive_parity(first);
+            }
+            let start_needed = self.next_unassigned_needed;
             self.next_unassigned += 1;
             self.next_unassigned_needed =
                 first_needed_offset(&self.spec, self.seg_start(self.next_unassigned));
+            // Ambiguous vertical intervals can lock independent workers a line
+            // apart, so later workers take the first worker's parity.
+            let seed_from_first = seg == 0 && self.spec.is_progressive();
+            let mut worker = Worker::spawn(
+                &self.spec,
+                &self.tape,
+                decoder,
+                start_needed,
+                seed_from_first.then_some(self.next_unassigned_needed),
+                self.capacity,
+            );
+            if seed_from_first {
+                // Free the input behind the first worker while it locks on, and
+                // stop waiting once it reaches the next segment without a field.
+                self.tape.set_reserve(Some(self.next_unassigned_needed));
+                self.progressive_parity = worker
+                    .peek_before_passed()
+                    .map(WriteableField::stitch_parity);
+            }
+            self.pool.insert(seg, worker);
         }
         let reserve =
             (!past_input(self, self.next_unassigned)).then_some(self.next_unassigned_needed);
@@ -1050,6 +1099,7 @@ pub fn decode_all_mt(
         spf,
         capacity,
         pool: HashMap::new(),
+        progressive_parity: None,
         next_unassigned: 0,
         next_unassigned_needed,
         committed: 0,
