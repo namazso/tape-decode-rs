@@ -403,6 +403,11 @@ fn repeated_sync_identifies_either_parity() {
     }
 }
 
+fn next_interval(predicted_line0: f64, distance_lines: f64, field_lines: f64) -> bool {
+    // Allow two lines of timing drift.
+    (0.0..field_lines).contains(&predicted_line0) && (distance_lines - field_lines).abs() <= 2.0
+}
+
 fn get_first_hsync_loc(
     validpulses_type: &[PulseType],
     validpulses_start: &[f64],
@@ -632,6 +637,18 @@ fn get_first_hsync_loc(
         + inter_field_state.prev_first_hsync_loc / meanlinelen)
         * meanlinelen)
         .round_ties_even();
+
+    // Missing VSYNC can shift the lock to the next field.
+    if progressive && valid_location_count > 0 && inter_field_state.prev_first_hsync_loc > 0.0 {
+        let measured = (first_hsync_loc + offset) / valid_location_count as f64;
+        let predicted_line0 = estimated_hsync_loc / meanlinelen - hsync_start_line;
+        let distance_lines = (measured - estimated_hsync_loc) / meanlinelen;
+        if next_interval(predicted_line0, distance_lines, current_field_lines) {
+            first_hsync_loc = 0.0;
+            offset = 0.0;
+            valid_location_count = 0;
+        }
+    }
 
     let mut used_estimated_hsync = false;
     if valid_location_count == 0 && inter_field_state.prev_first_hsync_loc > 0.0 {
@@ -1639,6 +1656,11 @@ fn try_get_pulses_core(
             expected_line0,
             expected_first_field,
         );
+
+        let limit = half_frame_limit(field.inlinelen, frame_lines);
+        if progressive && expected_line0.is_some_and(|x| x >= 0.0 && x < limit) {
+            fallback = fallback.filter(|f| f.line0 <= limit);
+        }
     }
 
     // Find the location of the first hsync pulse (first line of video after the vsync pulses).
