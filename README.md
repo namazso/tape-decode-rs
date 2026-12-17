@@ -52,13 +52,6 @@ tape-decode decode \
   capture.flac
 ```
 
-For recordings with repeated field parity, use `--field-order-action progressive`
-or set `"decode_options": {"field_order_action": "Progressive"}` in the profile.
-The decoder keeps every valid field in capture order, including both copies of
-a repeated picture. Each field retains its dropout data and `detectedFirstField`
-value. The TBC output alternates `isFirstField` labels starting with the first
-valid field. These labels do not identify matching copies.
-
 **Decode a 16 MHZ NTSC VHS tape from `capture.u8`, with 16 threads and 60 field per-thread offset**
 
 ```bash
