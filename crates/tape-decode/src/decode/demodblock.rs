@@ -241,6 +241,21 @@ fn ediff1d_complex_to_begin_zero(values: &[Complex32]) -> Vec<Complex32> {
     out
 }
 
+// Continue the periodic FFT block across both ends. Odd reflection at a
+// rectified minimum can drive the smoothed envelope through zero, creating
+// a gain spike that spreads through the whole block during demodulation.
+fn smooth_rf_envelope(hilbert: &[Complex32], filter: &[Sos<f32>], pad: usize) -> Vec<f32> {
+    // Fold the four-sample envelope delay into the wrap.
+    const DELAY: usize = 4;
+    let mut raw = Vec::with_capacity(hilbert.len() + 2 * pad);
+    let left = &hilbert[hilbert.len() - (pad + DELAY)..];
+    let right = &hilbert[..pad - DELAY];
+    for part in [left, hilbert, right] {
+        raw.extend(part.iter().map(|c| c.re.abs()));
+    }
+    sosfiltfilt_f32(filter, &raw)
+}
+
 pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut VideoChannels) {
     assert_eq!(rawdata.len(), BLOCKSIZE, "a block is decoded whole");
     // The whole RF conditioning chain works on the unique half spectrum; the
@@ -273,17 +288,11 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     let hilbert_spectrum = analytic_spectrum(&indata_fft, BLOCKSIZE);
     let mut hilbert = ifft_complex_owned_f32(hilbert_spectrum, spec.fft_block_inverse_f32.as_ref());
 
-    // The rectified envelope is |Re(analytic signal)|; derive it from `hilbert`
-    // rather than repeating the hilbert-filter multiply and inverse FFT. `c.re`
-    // is f32 and abs() only clears the sign bit, so keeping `raw_env` in f32 is
-    // exact and halves this block-sized buffer.
-    let mut raw_env: Vec<f32> = hilbert.iter().map(|c| c.re.abs()).collect();
-    roll(&mut raw_env, 4);
-
-    // `env` is a block-sized buffer that feeds the envelope output channel, the
-    // mean below, and the high-boost gain.
-    let env = sosfiltfilt_f32(&spec.video_env_post_filter, &raw_env);
-    let env_mean = sum_algebraic(&env) / env.len() as f32;
+    // Allow the 700 kHz smoother 3.2 us to settle at any input rate.
+    let pad = (spec.freq_hz() * 3.2e-6).ceil() as usize;
+    let smoothed = smooth_rf_envelope(&hilbert, &spec.video_env_post_filter, pad);
+    let env = &smoothed[pad..pad + BLOCKSIZE];
+    let env_mean = sum_algebraic(env) / env.len() as f32;
     let env_all_nonzero = env.iter().all(|&value| value != 0.0);
 
     if env_all_nonzero {
@@ -304,7 +313,7 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
             // fold it into a single scale and only divide by the envelope level
             // per sample.
             let gain_numerator = env_mean * 0.9 * high_boost_value;
-            for (sample, &level) in high_part.iter_mut().zip(&env) {
+            for (sample, &level) in high_part.iter_mut().zip(env) {
                 *sample *= gain_numerator / level;
             }
             let high_part_fft = rfft_f32(&high_part, spec.fft_block_r2c_f32.as_ref());
@@ -414,7 +423,7 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     // fused loop of per-sample pushes with their capacity checks.
     let demod_slice = slice_vec(&output_video, BLOCKCUT, BLOCKCUT_END, "demod");
     let demod_05_slice = slice_vec(&out_video05, BLOCKCUT, BLOCKCUT_END, "demod_05");
-    let envelope_slice = slice_vec(&env, BLOCKCUT, BLOCKCUT_END, "envelope");
+    let envelope_slice = slice_vec(env, BLOCKCUT, BLOCKCUT_END, "envelope");
     // The luma channels carry the recentered demod; restore the absolute-Hz
     // pedestal here, as they leave the block, so the rest of the pipeline
     // (levels, scaling, output) is unchanged. The envelope is amplitude data and
